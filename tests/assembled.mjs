@@ -17,7 +17,11 @@ const credential=()=>randomBytes(32).toString('hex');
 export async function assembled(tlsDir) {
   const dir=await mkdtemp(join(tmpdir(),'rec-assembled-'));
   const cfg=join(dir,'config','rec'), state=join(dir,'state','rec');
-  const xml='<opml><body><outline text="Science"><outline text="Weekend Journal" xmlUrl="https://news.invalid/feed"/></outline></body></opml>';
+  // Keep OPML order different from the flat, case-insensitive feed order.
+  const xml=`<opml><body>
+    <outline text="Science"><outline text="Weekend Journal" xmlUrl="https://news.invalid/feed"/></outline>
+    <outline text="evening wire" xmlUrl="https://news.invalid/empty"/>
+  </body></opml>`;
   const [source]=subscriptions(xml);
   const items=feed(`<rss><channel><item><guid>1</guid><title>Morning in Kyoto</title><link>https://news.invalid/story</link>
     <pubDate>2026-12-26T08:00:00Z</pubDate><content:encoded><![CDATA[<h2>First light</h2><p>京都の朝</p><p>Read <b>offline</b> on both devices.</p><blockquote>Shared reading state.</blockquote><ul><li>Morning walk</li><li>Breakfast</li></ul>]]></content:encoded></item>

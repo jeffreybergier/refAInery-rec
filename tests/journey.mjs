@@ -39,9 +39,21 @@ try {
     await d.click('Use Cleanroom'); await control('Use After Hours'); await capture('cleanroom');
     await d.click('Use After Hours'); await control('Use Cleanroom');
     await d.click('REC');
-    const sources=await d.label('Weekend Journal');
-    assert.ok(!sources.controls.some(c=>c.text==='Refresh'));
-    await capture('subscriptions');
+    const collections=async()=>{
+      const sources=await d.wait(s=>s.labels.filter(l=>l.text==='2').length===4,'collection and feed unread counts');
+      const labels=sources.labels.filter(l=>l.screen===sources.leaf).map(l=>l.text);
+      const names=['All articles','Unread','History','Science','evening wire','Weekend Journal'];
+      assert.deepEqual(labels.filter(t=>names.includes(t)),names);
+      assert.deepEqual(labels.filter(t=>/^\d+$/.test(t)),['2','2','0','2','0','2']);
+      assert.ok(!labels.some(t=>t.includes(' · 2 unread')));
+      assert.ok(!sources.controls.some(c=>c.text==='Refresh'));
+    };
+    await collections(); await capture('subscriptions');
+    await d.click('Use Cleanroom'); await control('Use After Hours');
+    await collections(); await capture('subscriptions-cleanroom');
+    await d.click('Science'); await d.label('Morning in Kyoto'); await d.label('Evening edition');
+    await d.click('< Back'); await collections();
+    await d.click('Use After Hours'); await control('Use Cleanroom');
     await d.click('Weekend Journal');
     const articles=await d.label('Morning in Kyoto');
     assert.ok(!articles.controls.some(c=>c.text==='Refresh'));
