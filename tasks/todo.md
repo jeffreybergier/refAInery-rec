@@ -1,20 +1,16 @@
 # REC V1 checks
 
-See plan.md for dependencies and the individual StrictDoc verification cases. Run `npm test` in REC for each server slice, `npm test` in NOC for its routes and `make -j4 test analyze` in HELM for shared C.
+See [plan.md](plan.md) and [StrictDoc verification](../../refAInery-spec/requirements/rec-verification.sdoc). Results below describe the exercised cases, not exhaustive coverage of all acceptance criteria.
 
-- [ ] rec-01 main/peer: private v2 registration, disconnection and restart
-- [ ] rec-02/03 feeds: nested OPML and inert normalized RSS/Atom items
-- [ ] rec-02 collection: conditional public-only fetch, independent backoff and safe reload
-- [ ] Checkpoint: fixture acquisition without any live network
-- [ ] rec-04 library: bounded snapshot, resume, ordered changes and archive identity
-- [ ] rec-04 reading: atomic receipts, replay, scoped bulk action and restart
-- [ ] rec-05 NOC: protected and local HTTP, mutation boundaries, disconnect and recovery
-- [ ] Checkpoint: isolated hub to two readers with independent cursors
-- [ ] rec-06 sync: stage pages and bodies with progress in worker; preserve cache on reset
-- [ ] rec-06 outbox: offline state, receipts and global sync health
-- [ ] rec-07 reader: bounded shared Markdown layout and safe links
-- [ ] Checkpoint: host unit tests and static analysis
-- [ ] rec-08 panes: Home, scopes and counts, lists, reader, actions and destinations
-- [ ] rec-09 assets: offline retention, mediated images and bounded decode
-- [ ] Checkpoint: scripts/test-all.mjs --with-spec, both target builds and isolated Chromium/iOS journeys
-- [ ] Local production: verify changed services, installed bundle and config without GitHub publication
+- [x] rec-01 — private v2 registration, setup, configuration reload and restart
+- [x] rec-02/03 — nested OPML, inert RSS/Atom, stable identities and conditional public-only collection
+- [x] rec-02 — workstation-only `settings.json`, server collection schedule, retained backoff and no client refresh command
+- [x] rec-04 — SQLite snapshot, delta resume, receipts, rollback, late replay, scoped bulk action and archive retention
+- [x] rec-05 — protected and local NOC routes, validation, unavailability and two-reader integration
+- [x] rec-06 — HELM staged replacement, body reuse, optimistic outbox and Sync Status
+- [x] rec-07 — shared Markdown rendering, safe links and mixed English/Japanese text
+- [x] rec-08 — three factory rooms in both themes, folder and feed scopes, stable deep windows, read-only opening, canonical destinations and no REC Refresh button
+- [x] rec-09 — offline text hydration, item-scoped media path, bounds and decoder checks
+- [x] Host tests, static analysis, transport fixtures, normal and fixture Podman builds for both targets, `scripts/test-all.mjs --with-spec`, both chezmoi profile renders
+- [x] Isolated `pw` and disposable iOS 6: browse, disconnect, open cached article, restart offline, reconnect, observe browser, mark unread offline on WASM, reload and watch iOS change. Verify folder mark-read and the summary distinction. See local `refAInery-helm/build/rec-verification/` for screenshots.
+- [x] Local deployment: idle NOC restart, REC user service, regular HELM bundle verified byte-for-byte, no push. No user OPML supplied; production starts in setup. No live publisher, physical device or production subscription writes used as test fixtures.
