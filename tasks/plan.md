@@ -1,0 +1,3 @@
+# REC V1
+
+Use the approved [capability order and dependencies](../../refAInery-spec/requirements/rec-capability-map.md) and [verification cases](../../refAInery-spec/requirements/rec-rss.sdoc). Track the same work in [todo](todo.md). No second sync engine: extend the HELM worker, scoped cursors, outbox and health UI. Keep feeds private behind the NOC hub. The risky boundaries are untrusted XML/HTML/network input, lost read acknowledgements and interrupted snapshot replacement. Test each independently and together using isolated storage and peers. Use incremental commits, retain the previous bundle, and never deploy an unverified client or interrupt active work.
