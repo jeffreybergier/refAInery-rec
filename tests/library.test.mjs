@@ -1,0 +1,56 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Library } from '../source/library.mjs';
+import { subscriptions,feed } from '../source/feeds.mjs';
+const opml = '<opml><body><outline text="News"><outline xmlUrl="https://example.org/feed"/></outline></body></opml>';
+const [s] = subscriptions(opml);
+const articles = n => feed(`<feed>${Array.from({length:n},(_,i)=>`<entry><id>${i}</id><content>item ${i}</content></entry>`).join('')}</feed>`,s.url);
+function fixture(t,n=1) {
+  const dir = mkdtempSync(join(tmpdir(),'rec-'));
+  const file = join(dir,'library.sqlite');
+  let lib = new Library(file);
+  t.after(()=>{lib.close();rmSync(dir,{recursive:true});});
+  lib.configure(opml); lib.receive(s,articles(n),{},1000);
+  return {lib,reopen(){lib.close();return lib=new Library(file);}};
+}
+test('bounded consistent snapshot, ordered deltas, foreign cursor reset and stable content',t=>{
+  const {lib}=fixture(t,140);
+  let page=lib.sync(), rows=[...page.rows];
+  assert.ok(page.more && page.snapshot);
+  lib.receive(s,articles(141),{},2000);
+  while(page.more){page=lib.sync(page.cursor);rows.push(...page.rows);}
+  assert.equal(rows.filter(x=>x.type==='item').length,140);
+  const delta=lib.sync(page.cursor);
+  assert.equal(delta.rows.filter(x=>x.type==='item').length,1);
+  assert.equal(lib.sync(delta.cursor).rows.length,0);
+  for (const bad of ['unknown',delta.cursor+'999']) assert.equal(lib.sync(bad).reset,true);
+  const item=rows.find(x=>x.type==='item');
+  assert.equal(lib.bodies([item.ref]).bodies[0].body,'item 0');
+  assert.equal(lib.item(item.id).id,item.id);
+  assert.throws(()=>lib.item(s.id),{status:404});
+});
+test('read receipt survives restart and late replay; rollback, stale bulk action, unsubscribe',t=>{
+  const fx=fixture(t); let db=fx.lib;
+  const item=db.sync().rows.find(x=>x.type==='item');
+  const cmd={operationId:'read-00000000001',id:item.id,read:true};
+  const receipt=db.read(cmd); const boundary=db.sync().cursor;
+  db=fx.reopen(); assert.deepEqual(db.receipt(cmd.operationId),receipt);
+  db.receive(s,[{...articles(1)[0],body:'correction'}],{},2000);
+  assert.equal(db.item(item.id).read,true);
+  db.read({...cmd,operationId:'read-00000000002',read:false});
+  assert.deepEqual(db.read(cmd),receipt); assert.equal(db.item(item.id).read,false);
+  assert.throws(()=>db.read({...cmd,read:false}),{status:409});
+  const bulk={operationId:'bulk-00000000003',scope:s.id,cursor:boundary,read:true};
+  assert.throws(()=>db.read(bulk),{status:409});
+  db.read({...bulk,cursor:db.sync().cursor}); assert.equal(db.item(item.id).read,true);
+  db.configure('<bad>'); assert.equal(db.due(1e12).length,1);
+  db.configure('<opml><body/></opml>'); assert.equal(db.due(1e12).length,0);
+  db.configure(opml); assert.equal(db.item(item.id).read,true);
+  assert.throws(()=>db.receipt('missing-00000000'),{status:404});
+  db.db.exec("CREATE TRIGGER fail BEFORE INSERT ON receipts BEGIN SELECT RAISE(ABORT,'failure'); END");
+  assert.throws(()=>db.read({...cmd,operationId:'read-00000000004',read:false}));
+  assert.equal(db.item(item.id).read,true);
+});
