@@ -1,0 +1,64 @@
+import { assembled } from './assembled.mjs';
+import { withBrowser } from '../../refAInery-helm/source/tests/system/browser.mjs';
+import { setTimeout as delay } from 'node:timers/promises';
+import { writeFile } from 'node:fs/promises';
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
+const dir=process.argv[2];
+const app=await assembled(dir);
+try {
+  const {local,remote,pat,id,hub}=app;
+  const item=async()=> (await fetch(`${local}/api/rec/item?id=${id}`)).json();
+  async function wait(read) {
+    for (let i=0;i<80;i++) {
+      if ((await item()).read===read) return;
+      await delay(150);
+    }
+    throw Error(`Read state failed to converge to ${read}`);
+  }
+  assert.equal((await item()).read,false);
+  if (dir) {
+    console.log('Isolated iOS fixture',new URL(remote).port,'ready');
+    await new Promise(resolve=>process.once('SIGUSR1',resolve));
+  }
+  let connected=true, bodies=0;
+  const relay={callModule(role,method,input) {
+    if (!connected) return {status:503};
+    if (method==='rec.bodies') ++bodies;
+    return hub.callModule(role,method,input);
+  }};
+  // @relation(RF-SYST-REC-001, RF-SYST-REC-002, scope=line, role=Test)
+  await withBrowser(async({driver:d})=>{
+    await d.click('REC'); await d.click('Weekend Journal'); await d.click('Morning in Kyoto');
+    await d.label('First light'); await d.label('京都の朝');
+    await wait(true);
+    const route=await d.fragment();
+    assert.equal(route,'#/rec/items/'+id);
+    if (dir) await writeFile(join(dir,'browser.png'),(await d.capture()).png);
+    console.log('WASM read committed');
+    await d.resize(1050); await d.label('First light'); await d.resize(390);
+    await d.click('Mark unread'); await wait(false);
+    await d.fresh(route,async fresh=>{await fresh.label('First light');await delay(2400);assert.equal((await item()).read,false);});
+    assert.equal(bodies,2,'one hydration for each independent reader');
+    if (dir) {
+      console.log('Ready for iOS to open the article');
+      await new Promise(resolve=>process.once('SIGUSR1',resolve));
+    } else {
+      const response=await fetch(remote+'/api/rec/read',{method:'POST',headers:{Authorization:'Bearer '+pat,
+        Origin:remote,'Content-Type':'application/json','X-Refainery-Request':'rec-read'},body:JSON.stringify({id,read:true,operationId:randomUUID()})});
+      assert.equal(response.status,200);
+    }
+    await wait(true); await d.wait(s=>s.controls.some(c=>c.text==='Mark unread'),'remote read');
+    connected=false;
+    await d.click('Mark unread');
+    await d.label('Offline · Cached articles'); await delay(1600);
+    assert.equal((await item()).read,true);
+    await d.reload(); await d.follow(route); await d.label('First light'); await d.label('Mark read');
+    assert.equal((await item()).read,true);
+    connected=true; await wait(false);
+    assert.equal(bodies,2,'no body transfer for read changes or warm reload');
+    console.log('Second client read seen on WASM; WASM offline unread survived reload and synchronized');
+    if (dir) await new Promise(resolve=>process.once('SIGUSR1',resolve));
+  },{rec:relay});
+} finally { await app.close(); }

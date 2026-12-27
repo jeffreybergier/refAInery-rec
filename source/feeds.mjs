@@ -23,7 +23,17 @@ function xml(input, base) {
   parser.on('opentag', ({name,attributes:a}) => {
     check(stack.length <= 48 && ++count <= 60000);
     const parent = stack.at(-1);
-    const node = { name:name.toLowerCase(), a, nodes:[], base:link(a['xml:base'],parent.base) || parent.base };
+    const split=name.indexOf(':');
+    const ns=Object.create(parent.ns ?? null);
+    for (const [k,v] of Object.entries(a)) if (k.startsWith('xmlns:')) ns[k.slice(6)]=v;
+    // RSS in the wild often uses undeclared content:encoded. Resolve known
+    // names without requiring the entire document to be namespace-correct.
+    if (split>0) {
+      const uri=ns[name.slice(0,split)], local=name.slice(split+1);
+      if (uri==='http://www.w3.org/2005/Atom' || uri==='http://www.w3.org/1999/xhtml') name=local;
+      if (uri==='http://purl.org/rss/1.0/modules/content/') name='content:'+local;
+    }
+    const node = { name:name.toLowerCase(), ns, a, nodes:[], base:link(a['xml:base'],parent.base) || parent.base };
     parent.nodes.push(node);
     stack.push(node);
   });
@@ -51,7 +61,7 @@ export function subscriptions(input) {
       check(n.name === 'outline');
       const title = compact(n.a.title || n.a.text || '',96);
       if (n.a.xmlUrl !== undefined || n.a.xmlurl !== undefined) {
-        const url = link(n.a.xmlUrl ?? n.a.xmlurl);
+        const url = link(n.a.xmlUrl ?? n.a.xmlurl).split('#',1)[0];
         check(url && !children(n,'outline').length);
         const source = sources.get(url) ?? { id:key(url), url, title:title || new URL(url).hostname, paths:[] };
         if (!source.paths.some(p => JSON.stringify(p) === JSON.stringify(path))) source.paths.push(path);
@@ -125,7 +135,9 @@ export function feed(input, source, base=source) {
   for (const n of nodes) {
     const target = children(n,'link').find(c => !c.a.rel || c.a.rel === 'alternate');
     const url = link(atom ? target?.a.href : text(target),target?.base);
-    const title = compact(field(n,'title'));
+    const titleNode=child(n,'title');
+    const title = compact(atom && titleNode?.a.type==='html' ? markdown(titleNode,true,base,{})
+      .replace(/[*`\\]/g,'') : field(n,'title'));
     const date = field(n,'published') || field(n,'pubdate') || field(n,'dc:date') || field(n,'updated');
     const guid = field(n,atom?'id':'guid');
     const images = {};
@@ -137,8 +149,9 @@ export function feed(input, source, base=source) {
     if (Buffer.byteLength(body)>262144) { body = Array.from(body).slice(0,64000).join('')+'…'; kind='summary'; }
     const id = key(source, guid ? ['id',guid] : url ? ['link',url] : ['fallback',title,date,title ? '' : body]);
     items.push({ id, source:key(source), title:title || '(Untitled)', url, kind, body, images,
-      author:compact(field(n,'author') || field(n,'dc:creator'),96), published:Date.parse(date) || 0,
-      summary:compact(body.replace(/!?\[([^\]]*)\]\([^)]*\)/g,'$1').replace(/[*#`\\]/g,''),180) });
+      author:compact(atom ? field(child(n,'author') || child(channel,'author') || n,'name') :
+        field(n,'author') || field(n,'dc:creator'),96), published:Date.parse(date) || 0,
+      summary:compact(body.slice(0,4096).replace(/!?\[([^\[\]]*)\]\([^)]*\)/g,'$1').replace(/[*#`\\]/g,''),180) });
   }
   return items;
 }

@@ -3,6 +3,7 @@ import test from 'node:test';
 import { Library } from '../source/library.mjs';
 import { collect, download, publicAddress, media } from '../source/collector.mjs';
 
+// @relation(RF-SWT-REC-002, scope=line, role=Test)
 test('public addresses only, including redirects and mapped addresses',async()=>{
   for(const address of ['::','::1','::ffff:127.0.0.1','100.80.2.1','169.254.169.254','10.0.0.1','fe80::2','fd00::1','192.168.1.1']) assert.equal(publicAddress(address),false,address);
   assert.ok(publicAddress('1.1.1.1'));
@@ -13,6 +14,7 @@ test('public addresses only, including redirects and mapped addresses',async()=>
   assert.equal(calls,1);
   await assert.rejects(download('https://example.org',{},async()=>[{address:'::1',family:6}],()=>assert.fail()));
 });
+// @relation(RF-SWT-REC-002, scope=line, role=Test)
 test('conditional acquisition, isolated failure, 304 and retained validators',async t=>{
   const db=new Library(':memory:'); t.after(()=>db.close());
   db.configure('<opml><body><outline xmlUrl="https://a.example/"/><outline xmlUrl="https://b.example/"/></body></opml>');
@@ -28,6 +30,7 @@ test('conditional acquisition, isolated failure, 304 and retained validators',as
   await collect(db,2000000,async url=>({status:200,url,headers:{etag:'b'},bytes:Buffer.from('<bad>')}));
   assert.equal(db.due(3000000).find(r=>r.url.includes('a.example')).etag,'a');
 });
+// @relation(RF-SWT-REC-002, scope=line, role=Test)
 test('reject unrecognized and oversized media before returning bytes',async()=>{
   const source={image:()=> 'https://example.org/pic'};
   for(const bytes of [Buffer.from('not a png'),Buffer.alloc(2500000)]) await assert.rejects(media(source,{},async()=>({status:200,headers:{'content-type':'image/png'},bytes})));

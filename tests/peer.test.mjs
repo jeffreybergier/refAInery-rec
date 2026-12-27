@@ -5,6 +5,7 @@ import { once } from 'node:events';
 import { WebSocketServer } from 'ws';
 import { connect } from '../source/peer.mjs';
 
+// @relation(RF-SWT-REC-001, scope=line, role=Test)
 test('authenticate and register before serving bounded v2 requests', async t => {
   const hub = new WebSocketServer({ host:'127.0.0.1', port:0 });
   t.after(() => hub.close());

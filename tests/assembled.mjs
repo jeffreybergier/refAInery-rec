@@ -1,0 +1,54 @@
+// Optional integration: sibling HELM/NOC checkouts, no real credentials or subscriptions.
+import { mkdtemp, mkdir, writeFile, rm, readFile } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import { join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
+import { listenForFloor } from '../../refAInery-noc/source/floor-hub.js';
+import { listenForWebListeners } from '../../refAInery-noc/source/web.js';
+import { createPatStore } from '../../refAInery-noc/source/pats.js';
+import { syntheticHub } from '../../refAInery-helm/scripts/synthetic-hub.mjs';
+import { Library } from '../source/library.mjs';
+import { subscriptions, feed } from '../source/feeds.mjs';
+const root=resolve(import.meta.dirname,'..');
+const credential=()=>randomBytes(32).toString('hex');
+export async function assembled(tlsDir) {
+  const dir=await mkdtemp(join(tmpdir(),'rec-assembled-'));
+  const cfg=join(dir,'config','rec'), state=join(dir,'state','rec');
+  const xml='<opml><body><outline text="Science"><outline text="Weekend Journal" xmlUrl="https://news.invalid/feed"/></outline></body></opml>';
+  const [source]=subscriptions(xml);
+  const items=feed(`<rss><channel><item><guid>1</guid><title>Morning in Kyoto</title><link>https://news.invalid/story</link>
+    <pubDate>2026-12-26T08:00:00Z</pubDate><content:encoded><![CDATA[<h2>First light</h2><p>京都の朝</p><p>Read <b>offline</b> on both devices.</p><blockquote>Shared reading state.</blockquote><ul><li>Morning walk</li><li>Breakfast</li></ul>]]></content:encoded></item>
+    <item><guid>2</guid><title>Evening edition</title><pubDate>2026-12-25T11:00:00Z</pubDate><description>Short preview</description></item></channel></rss>`,source.url);
+  const key=credential(),pat='rfn_'+credential();
+  const pats=createPatStore(()=>[pat]); await pats.refresh();
+  await Promise.all([cfg,state].map(d=>mkdir(d,{recursive:true,mode:0o700})));
+  await writeFile(join(cfg,'module.key'),key,{mode:0o600});
+  await writeFile(join(cfg,'subscriptions.opml'),xml,{mode:0o600});
+  const db=new Library(join(state,'library.sqlite'));
+  db.configure(xml); db.receive(source,items,{},Date.now());
+  db.db.exec('UPDATE sources SET due=8000000000000000'); db.close();
+  const hub=await listenForFloor({port:0,key:credential(),modules:{rec:key}});
+  const child=spawn(process.execPath,['source/main.mjs'],{cwd:root,env:{REFAINERY_CONFIG_DIR:join(dir,'config'),
+    REFAINERY_STATE_DIR:join(dir,'state'),REFAINERY_NOC_MODULE_PORT:String(hub.port)},stdio:'ignore'});
+  let app,peers;
+  const close=async()=>{
+    await app?.close(); pats.close(); peers?.close();
+    if (child.exitCode===null && child.kill()) await once(child,'exit');
+    await hub.close(); await rm(dir,{recursive:true,force:true});
+  };
+  try {
+    for (let i=0;!(await hub.callModule('rec','rec.sync',{})).result;i++) {
+      if (i>=80) throw Error('REC did not register'); await delay(50);
+    }
+    peers=await syntheticHub({noc:resolve(root,'../refAInery-noc'),directory:dir,browser:true});
+    const tls=tlsDir ? {key:await readFile(join(tlsDir,'key.pem')),cert:await readFile(join(tlsDir,'cert.pem'))} : undefined;
+    app=await listenForWebListeners({pats,port:0,localPort:0,tls,hub:{...peers.hub,callModule:(role,...args)=>
+      role==='rec' ? hub.callModule(role,...args) : peers.hub.callModule(role,...args)}});
+    const local=`http://127.0.0.1:${app.local.port}`,remote=`${tls?'https':'http'}://127.0.0.1:${app.web.port}`;
+    if (tlsDir) await writeFile(join(tlsDir,'noc.profile'),`${remote}\n${pat}\n`,{mode:0o600,flag:'wx'});
+    return {hub,local,remote,pat,close,id:items[0].id};
+  } catch (error) { await close(); throw error; }
+}

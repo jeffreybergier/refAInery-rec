@@ -8,6 +8,7 @@ import { once } from 'node:events';
 import { randomBytes } from 'node:crypto';
 import { WebSocketServer } from 'ws';
 
+// @relation(RF-SWT-REC-001, scope=line, role=Test)
 test('isolated process: setup, configuration reload and no private listener',{timeout:10000},async t=>{
   const root=mkdtempSync(join(tmpdir(),'rec-'));
   t.after(()=>rmSync(root,{recursive:true,force:true}));

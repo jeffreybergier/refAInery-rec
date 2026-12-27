@@ -16,6 +16,7 @@ function fixture(t,n=1) {
   lib.configure(opml); lib.receive(s,articles(n),{},1000);
   return {lib,reopen(){lib.close();return lib=new Library(file);}};
 }
+// @relation(RF-SWT-REC-003, scope=line, role=Test)
 test('bounded consistent snapshot, ordered deltas, foreign cursor reset and stable content',t=>{
   const {lib}=fixture(t,140);
   let page=lib.sync(), rows=[...page.rows];
@@ -32,6 +33,7 @@ test('bounded consistent snapshot, ordered deltas, foreign cursor reset and stab
   assert.equal(lib.item(item.id).id,item.id);
   assert.throws(()=>lib.item(s.id),{status:404});
 });
+// @relation(RF-SWT-REC-003, scope=line, role=Test)
 test('read receipt survives restart and late replay; rollback, stale bulk action, unsubscribe',t=>{
   const fx=fixture(t); let db=fx.lib;
   const item=db.sync().rows.find(x=>x.type==='item');
@@ -47,6 +49,9 @@ test('read receipt survives restart and late replay; rollback, stale bulk action
   assert.throws(()=>db.read(bulk),{status:409});
   db.read({...bulk,cursor:db.sync().cursor}); assert.equal(db.item(item.id).read,true);
   db.configure('<bad>'); assert.equal(db.due(1e12).length,1);
+  db=fx.reopen(); db.configure(undefined);
+  assert.equal(db.get('config').status,'invalid'); assert.equal(db.due(1e12).length,1);
+  assert.equal(db.item(item.id).read,true);
   db.configure('<opml><body/></opml>'); assert.equal(db.due(1e12).length,0);
   db.configure(opml); assert.equal(db.item(item.id).read,true);
   assert.throws(()=>db.receipt('missing-00000000'),{status:404});
