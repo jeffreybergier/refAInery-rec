@@ -1,0 +1,145 @@
+import { SaxesParser } from 'saxes';
+import { parseFragment } from 'parse5';
+import { createHash } from 'node:crypto';
+
+export const key = (...parts) => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+export function link(value, base) {
+  if (!value?.trim()) return '';
+  try {
+    const u = new URL(value,base || undefined);
+    if (/^https?:$/.test(u.protocol) && !u.username && !u.password && u.href.length <= 2048) return u.href;
+  } catch { /* Malformed publisher references are inert. */ }
+  return '';
+}
+const check = ok => { if (!ok) throw new Error('Invalid feed or subscriptions'); };
+const compact = (s, max=256) => Array.from(s.replace(/\s+/g,' ').trim()).slice(0,max).join('');
+function xml(input, base) {
+  check(Buffer.byteLength(input) <= 4194304);
+  const parser = new SaxesParser();
+  const root = { nodes: [], base };
+  const stack = [root];
+  let count = 0;
+  parser.on('doctype', () => check(false));
+  parser.on('opentag', ({name,attributes:a}) => {
+    check(stack.length <= 48 && ++count <= 60000);
+    const parent = stack.at(-1);
+    const node = { name:name.toLowerCase(), a, nodes:[], base:link(a['xml:base'],parent.base) || parent.base };
+    parent.nodes.push(node);
+    stack.push(node);
+  });
+  parser.on('closetag', () => stack.pop());
+  const text = value => stack.at(-1).nodes.push(value);
+  parser.on('text', text);
+  parser.on('cdata', text);
+  parser.write(input).close();
+  return root.nodes.find(n => n.name);
+}
+const children = (n,name) => n.nodes.filter(c => c.name === name);
+const child = (n,name) => children(n,name)[0];
+const text = n => typeof n === 'string' ? n : n?.nodes.map(text).join('') || '';
+const field = (n,name) => text(child(n,name)).trim();
+
+// @relation(RF-SW-REC-002, scope=range_start, role=Implementation)
+export function subscriptions(input) {
+  const root = xml(input);
+  check(root.name === 'opml' && children(root,'body').length === 1);
+  const sources = new Map();
+  function walk(node,path) {
+    check(path.length <= 12);
+    for (const n of node.nodes) {
+      if (typeof n === 'string' && !n.trim()) continue;
+      check(n.name === 'outline');
+      const title = compact(n.a.title || n.a.text || '',96);
+      if (n.a.xmlUrl !== undefined || n.a.xmlurl !== undefined) {
+        const url = link(n.a.xmlUrl ?? n.a.xmlurl);
+        check(url && !children(n,'outline').length);
+        const source = sources.get(url) ?? { id:key(url), url, title:title || new URL(url).hostname, paths:[] };
+        if (!source.paths.some(p => JSON.stringify(p) === JSON.stringify(path))) source.paths.push(path);
+        check(source.paths.length <= 32 && JSON.stringify(source.paths).length <= 8192);
+        sources.set(url,source);
+      } else {
+        check(title && !/^(rss|atom|include)$/i.test(n.a.type));
+        walk(n,[...path,title]);
+      }
+    }
+  }
+  walk(child(root,'body'),[]);
+  return [...sources.values()];
+}
+// @relation(RF-SW-REC-002, scope=range_end)
+
+// @relation(RF-SW-REC-004, scope=range_start, role=Implementation)
+const escape = s => s.replace(/[\\*_`[\]<>!#~|]/g,'\\$&').replace(/^(\s*)([-+])/gm,'$1\\$2');
+const hidden = new Set(['script','style','svg','iframe','object','embed','form','template','noscript','audio','video','head']);
+function markdown(node, atom, base, images) {
+  if (!node) return '';
+  if (atom && !['html','xhtml','text/html','application/xhtml+xml'].includes(node.a.type)) return escape(text(node).trim());
+  const tree = node.nodes.some(n => n.name) ? node : parseFragment(text(node));
+  function render(n,depth=0,pre=false) {
+    if (depth > 48) return '';
+    const name = (n.tagName || n.name || '').replace(/^xhtml:/,'');
+    if (hidden.has(name)) return '';
+    if (typeof n === 'string' || n.nodeName === '#text') {
+      const s = typeof n === 'string' ? n : n.value;
+      return pre ? s.replaceAll('`','ˋ') : escape(s.replace(/\s+/g,' '));
+    }
+    const attr = k => n.a?.[k] ?? n.attrs?.find(a => a.name === k)?.value;
+    const content = (n.nodes || n.childNodes || []).map(c => render(c,depth+1,pre || name==='pre' || name==='code')).join('');
+    check(content.length <= 4194304);
+    const block = s => `\n\n${s.trim()}\n\n`;
+    if (name === 'img') {
+      const url = link(attr('src'),n.base || base), alt = escape(compact(attr('alt') || 'Image'));
+      if (!url || Object.keys(images).length >= 32) return alt;
+      const id = key(url);
+      images[id] = url;
+      return `![${alt}](rec:${id})`;
+    }
+    if (name === 'a') {
+      const url = link(attr('href'),n.base || base).replaceAll('(','%28').replaceAll(')','%29');
+      return url && content.trim() ? `[${content}](${url})` : content;
+    }
+    if (/^h[1-6]$/.test(name)) return block('#'.repeat(Number(name[1]))+' '+content);
+    if (['p','div','section','article','figure','tr'].includes(name)) return block(content);
+    if (name === 'br') return '\n';
+    if (name === 'hr') return block('---');
+    if (name === 'blockquote') return block(content.trim().replace(/^/gm,'> '));
+    if (name === 'li') return `\n- ${content.trim()}`;
+    if (name === 'ol') { let i = 0; return block(content.replace(/^- /gm,() => `${++i}. `)); }
+    if (name === 'ul') return block(content);
+    if (name === 'pre') return block('```\n'+content+'\n```');
+    if (name === 'code' && !pre) return '`'+content+'`';
+    if (['b','strong'].includes(name)) return `**${content}**`;
+    if (['i','em'].includes(name)) return `*${content}*`;
+    return content;
+  }
+  return render(tree).replace(/\n{3,}/g,'\n\n').trim();
+}
+
+export function feed(input, source, base=source) {
+  const root = xml(input,base), atom = root.name === 'feed';
+  const channel = atom || root.name === 'rdf:rdf' ? root : root.name === 'rss' && child(root,'channel');
+  check(channel);
+  const nodes = children(channel,atom ? 'entry' : 'item');
+  check(nodes.length <= 2000);
+  const items = [];
+  for (const n of nodes) {
+    const target = children(n,'link').find(c => !c.a.rel || c.a.rel === 'alternate');
+    const url = link(atom ? target?.a.href : text(target),target?.base);
+    const title = compact(field(n,'title'));
+    const date = field(n,'published') || field(n,'pubdate') || field(n,'dc:date') || field(n,'updated');
+    const guid = field(n,atom?'id':'guid');
+    const images = {};
+    const full = child(n,atom?'content':'content:encoded'), summary = child(n,atom?'summary':'description');
+    const convert = c => markdown(c,atom,c?.a['xml:base'] ? c.base : url || n.base,images);
+    let body = convert(full), kind = 'full';
+    if (!body) { body = convert(summary); kind = body ? 'summary' : 'link'; }
+    if (!url && !body && !title) continue;
+    if (Buffer.byteLength(body)>262144) { body = Array.from(body).slice(0,64000).join('')+'…'; kind='summary'; }
+    const id = key(source, guid ? ['id',guid] : url ? ['link',url] : ['fallback',title,date,title ? '' : body]);
+    items.push({ id, source:key(source), title:title || '(Untitled)', url, kind, body, images,
+      author:compact(field(n,'author') || field(n,'dc:creator'),96), published:Date.parse(date) || 0,
+      summary:compact(body.replace(/!?\[([^\]]*)\]\([^)]*\)/g,'$1').replace(/[*#`\\]/g,''),180) });
+  }
+  return items;
+}
+// @relation(RF-SW-REC-004, scope=range_end)
