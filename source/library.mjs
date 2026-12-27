@@ -21,6 +21,8 @@ export class Library {
     this.db = new DatabaseSync(file);
     this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=2000;
       CREATE TABLE IF NOT EXISTS identity(epoch TEXT PRIMARY KEY);
+      CREATE TABLE IF NOT EXISTS schedule(singleton INTEGER PRIMARY KEY CHECK(singleton=1),minutes INTEGER NOT NULL);
+      INSERT OR IGNORE INTO schedule VALUES(1,15);
       CREATE TABLE IF NOT EXISTS sources(id TEXT PRIMARY KEY,url TEXT,active INTEGER,due INTEGER,
         etag TEXT,modified TEXT,failures INTEGER DEFAULT 0);
       CREATE TABLE IF NOT EXISTS changes(seq INTEGER PRIMARY KEY,id TEXT,data TEXT);
@@ -28,6 +30,7 @@ export class Library {
       CREATE TABLE IF NOT EXISTS current(id TEXT PRIMARY KEY,seq INTEGER);
       CREATE TABLE IF NOT EXISTS bodies(ref TEXT PRIMARY KEY,body TEXT,images TEXT);
       CREATE TABLE IF NOT EXISTS receipts(op TEXT PRIMARY KEY,payload TEXT,result TEXT);`);
+    this.intervalMs=this.db.prepare('SELECT minutes FROM schedule').get().minutes*60000;
     this.epoch=this.db.prepare('SELECT epoch FROM identity').get()?.epoch;
     if (!this.epoch) {
       this.epoch=randomUUID();
@@ -75,6 +78,22 @@ export class Library {
     });
     return true;
   }
+  // @relation(RF-SW-REC-003, scope=range_start, role=Implementation)
+  schedule(input) {
+    const settings=JSON.parse(input);
+    const minutes=settings?.refreshIntervalMinutes;
+    demand(Number.isInteger(minutes) && minutes>=1 && minutes<=1440 && Object.keys(settings).length===1);
+    const ms=minutes*60000;
+    if (ms===this.intervalMs) return;
+    this.atomic(()=>{
+      this.db.prepare('UPDATE schedule SET minutes=? WHERE singleton=1').run(minutes);
+      // Only rebase successful polls. New feeds are still due immediately and
+      // an interval edit must not defeat Retry-After or the failure backoff.
+      this.db.prepare(`UPDATE sources SET due=(SELECT json_extract(data,'$.success') FROM current
+        JOIN changes USING(seq) WHERE current.id=sources.id)+? WHERE active=1 AND failures=0 AND due>0`).run(ms);
+    });
+    this.intervalMs=ms;
+  }
   due(now) {
     return this.db.prepare('SELECT * FROM sources WHERE active=1 AND due<=? ORDER BY due,id LIMIT 16').all(now);
   }
@@ -89,7 +108,7 @@ export class Library {
       }
       this.put({...source,success:now,failed:false});
       this.db.prepare(`UPDATE sources SET due=?,failures=0,etag=?,modified=? WHERE id=?`).run(
-        now+900000,headers.etag ?? (items ? null : s.etag),headers['last-modified'] ?? (items ? null : s.modified),s.id);
+        now+this.intervalMs,headers.etag ?? (items ? null : s.etag),headers['last-modified'] ?? (items ? null : s.modified),s.id);
     });
   }
   fail(s,now,retry=0) {
@@ -99,6 +118,7 @@ export class Library {
       this.put({...this.get(s.id),failed:true});
     });
   }
+  // @relation(RF-SW-REC-003, scope=range_end)
   item(id) {
     demand(identifier(id));
     const item=this.get(id);

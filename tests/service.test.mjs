@@ -7,6 +7,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { randomBytes } from 'node:crypto';
 import { WebSocketServer } from 'ws';
+import { DatabaseSync } from 'node:sqlite';
 
 // @relation(RF-SWT-REC-001, scope=line, role=Test)
 test('isolated process: setup, configuration reload and no private listener',{timeout:10000},async t=>{
@@ -15,6 +16,7 @@ test('isolated process: setup, configuration reload and no private listener',{ti
   const hub=new WebSocketServer({host:'127.0.0.1',port:0}); await once(hub,'listening'); t.after(()=>hub.close());
   const dir=join(root,'cfg','rec'); mkdirSync(dir,{recursive:true,mode:0o700});
   writeFileSync(join(dir,'module.key'),randomBytes(32).toString('hex'),{mode:0o600});
+  writeFileSync(join(dir,'settings.json'),'{"refreshIntervalMinutes":25}');
   const proc=spawn(process.execPath,['source/main.mjs'],{env:{REFAINERY_CONFIG_DIR:join(root,'cfg'),REFAINERY_STATE_DIR:join(root,'state'),REFAINERY_NOC_MODULE_PORT:String(hub.address().port)}});
   t.after(()=>proc.kill());
   const [ws]=await Promise.race([once(hub,'connection'),once(proc,'exit').then(()=>{throw Error('startup failed');})]);
@@ -23,9 +25,17 @@ test('isolated process: setup, configuration reload and no private listener',{ti
   send({id:(await receive()).id,result:{registered:true}});
   const config=async()=>{send({method:'rec.sync',id:'x'});return (await receive()).result.rows[0].status;};
   assert.equal(await config(),'setup');
+  const db=new DatabaseSync(join(root,'state','rec','library.sqlite'),{readOnly:true});
+  t.after(()=>db.close());
+  const interval=()=>db.prepare('SELECT minutes FROM schedule').get().minutes;
+  assert.equal(interval(),25);
+  writeFileSync(join(dir,'settings.json'),'{"refreshIntervalMinutes":7}');
   writeFileSync(join(dir,'subscriptions.opml'),'<opml><body/></opml>');
   proc.kill('SIGHUP');
   for(let i=0;i<25 && await config()!=='configured';i++) await new Promise(r=>setTimeout(r,40));
   assert.equal(await config(),'configured');
+  assert.equal(interval(),7);
+  send({method:'rec.refresh',id:'forbidden'});
+  assert.equal((await receive()).error.data.status,404);
   proc.kill();await once(proc,'exit');
 });

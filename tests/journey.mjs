@@ -30,12 +30,28 @@ try {
   }};
   // @relation(RF-SYST-REC-001, RF-SYST-REC-002, scope=line, role=Test)
   await withBrowser(async({driver:d})=>{
-    await d.click('REC'); await d.click('Weekend Journal'); await d.click('Morning in Kyoto');
+    const shots=dir || process.env.REC_TEST_SHOTS;
+    async function capture(name) {
+      if (shots) await writeFile(join(shots,name+'.png'),(await d.capture()).png);
+    }
+    await d.label('News & feeds'); await capture('factory');
+    const control=text=>d.wait(s=>s.controls.some(c=>c.text===text),text);
+    await d.click('Use Cleanroom'); await control('Use After Hours'); await capture('cleanroom');
+    await d.click('Use After Hours'); await control('Use Cleanroom');
+    await d.click('REC');
+    const sources=await d.label('Weekend Journal');
+    assert.ok(!sources.controls.some(c=>c.text==='Refresh'));
+    await capture('subscriptions');
+    await d.click('Weekend Journal');
+    const articles=await d.label('Morning in Kyoto');
+    assert.ok(!articles.controls.some(c=>c.text==='Refresh'));
+    assert.ok(articles.controls.some(c=>c.text==='Mark all read'));
+    await capture('articles'); await d.click('Morning in Kyoto');
     await d.label('First light'); await d.label('京都の朝');
     await wait(true);
     const route=await d.fragment();
     assert.equal(route,'#/rec/items/'+id);
-    if (dir) await writeFile(join(dir,'browser.png'),(await d.capture()).png);
+    await capture('browser');
     console.log('WASM read committed');
     await d.resize(1050); await d.label('First light'); await d.resize(390);
     await d.click('Mark unread'); await wait(false);

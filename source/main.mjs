@@ -7,6 +7,7 @@ import { connect } from './peer.mjs';
 import { collect, media } from './collector.mjs';
 import { Library, demand } from './library.mjs';
 
+// @relation(RF-SW-REC-001, scope=range_start, role=Implementation)
 const env=process.env;
 const config=join(env.REFAINERY_CONFIG_DIR || join(env.XDG_CONFIG_HOME || join(homedir(),'.config'),'refainery'),'rec');
 const state=join(env.REFAINERY_STATE_DIR || join(env.XDG_STATE_HOME || join(homedir(),'.local','state'),'refainery'),'rec');
@@ -19,7 +20,7 @@ async function file(name,secret=false) {
   const f=await open(join(config,name),constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
   try {
     const s=await f.stat();
-    demand(s.isFile() && s.uid===process.getuid() && s.size<=(secret?128:4194304) && !(s.mode & (secret?0o077:0o022)));
+    demand(s.isFile() && s.uid===process.getuid() && s.size<=(secret?128:name==='settings.json'?4096:4194304) && !(s.mode & (secret?0o077:0o022)));
     return new TextDecoder('utf8',{fatal:true}).decode(await f.readFile());
   } finally { await f.close(); }
 }
@@ -33,12 +34,21 @@ async function run() {
   const key=(await file('module.key',true)).trim();
   demand(/^[0-9a-f]{64}$/.test(key));
   const db=new Library(join(state,'library.sqlite'));
-  let previous=null, loading=false;
+  let previous=null, previousSettings, loading=false;
   async function reload() {
     if (loading) return;
     loading=true;
     try {
-      const input=await file('subscriptions.opml').catch(e=>e.code==='ENOENT'?undefined:'');
+      const optional=name=>file(name).catch(e=>e.code==='ENOENT'?undefined:'');
+      const [settings,input]=await Promise.all([optional('settings.json'),optional('subscriptions.opml')]);
+      if (settings!==previousSettings) {
+        if (settings!==undefined) {
+          try { db.schedule(settings); } catch {
+            console.error('Invalid rec/settings.json; retaining the last collection interval.');
+          }
+        }
+        previousSettings=settings;
+      }
       if (previous!==input) { db.configure(input); previous=input; }
     } finally { loading=false; }
   }
@@ -69,6 +79,7 @@ async function run() {
   })()]);
   db.close();
 }
+// @relation(RF-SW-REC-001, scope=range_end)
 try { await run(); } catch {
   stop.abort();
   console.error('REC unavailable: check private config, key and state directory.');

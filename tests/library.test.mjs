@@ -16,6 +16,26 @@ function fixture(t,n=1) {
   lib.configure(opml); lib.receive(s,articles(n),{},1000);
   return {lib,reopen(){lib.close();return lib=new Library(file);}};
 }
+// @relation(RF-SWT-REC-002, scope=line, role=Test)
+test('server schedule: rebase due times on success, not client reads or restart',t=>{
+  const fx=fixture(t); let db=fx.lib;
+  assert.equal(db.due(900999).length,0); assert.equal(db.due(901000).length,1);
+  db.schedule('{"refreshIntervalMinutes":5}');
+  assert.equal(db.due(300999).length,0);
+  assert.equal(db.due(301000).length,1);
+  db.receive(s,null,{},301000);
+  db=fx.reopen();
+  for (const bad of ['','null','{}','{"refreshIntervalMinutes":0}','{"refreshIntervalMinutes":1.5}',
+    '{"refreshIntervalMinutes":1441}','{"refreshIntervalMinutes":"10"}']) assert.throws(()=>db.schedule(bad));
+  const page=db.sync(); db.bodies([page.rows.find(r=>r.type==='item').ref]); db.sync(page.cursor);
+  assert.equal(db.due(600999).length,0);
+  const [source]=db.due(601000); assert.ok(source);
+  db.fail(source,601000,1800000);
+  db.schedule('{"refreshIntervalMinutes":1}');
+  assert.equal(db.due(2400999).length,0); assert.equal(db.due(2401000).length,1);
+  db.receive(s,null,{},2401000);
+  assert.equal(db.due(2460999).length,0); assert.equal(db.due(2461000).length,1);
+});
 // @relation(RF-SWT-REC-003, scope=line, role=Test)
 test('bounded consistent snapshot, ordered deltas, foreign cursor reset and stable content',t=>{
   const {lib}=fixture(t,140);
