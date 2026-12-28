@@ -62,8 +62,7 @@ async function run() {
       case 'rec.media': return media(db,p);
       case 'rec.read': return db.read(p);
       case 'rec.receipt': return db.receipt(p.operationId);
-      // @relation(RF-SW-REC-DOC-004, scope=line, role=Implementation)
-      default: demand(false,404); // No catalog, description lookup, or playback dispatch.
+      default: demand(false,404);
     }
   }
   await Promise.all([(async()=>{

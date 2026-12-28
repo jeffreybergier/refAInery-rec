@@ -7,6 +7,7 @@ import {join} from 'node:path';
 import {Library} from '../source/library.mjs';
 import {feed,key,subscriptions} from '../source/feeds.mjs';
 import {collect} from '../source/collector.mjs';
+import {page,publishDescription} from '../source/document-wire.mjs';
 
 const fixture = name => JSON.parse(readFileSync(new URL(`../../refAInery-spec/fixtures/document-read/${name}.json`,import.meta.url)));
 const sources=fixture('sources'), wire=fixture('wire'), transfer=fixture('transfer');
@@ -33,6 +34,28 @@ test('SPEC sources: exact literal and declared RSS/Atom alternatives', t=>{
   const atom=feed(sources.rec.atom.input,url);
   assert.deepEqual(atom.map(a=>a.kind),sources.rec.atom.expect.kinds);
   assert.match(atom[2].body,new RegExp(sources.rec.atom.expect.xhtmlHref));
+});
+
+// @relation(RF-SW-TEST-REC-DOC-004, scope=line, role=Test)
+test('supplied media descriptions project offline as literal bodies, not metadata or actions', t=>{
+  const fetch = t.mock.method(globalThis,'fetch',()=>assert.fail('description projection must not fetch media'));
+  const open=({body,descriptor}, request={offset:0})=>page(body,descriptor,request);
+  const expected=['00\\:00 Opening  \n\n\\*not emphasis\\*  \n日本語','A series  \n1\\. Literal line'];
+  for (const [i,{type,title,description}] of sources.rec.catalog.entries()) {
+    const id=key(type,title);
+    const first=open(publishDescription(id,description));
+    assert.equal(first.markdown,expected[i]);
+    assert.deepEqual(first.assets,[]);
+    assert.ok(!first.markdown.includes(title));
+    assert.deepEqual(open(publishDescription(id,description),{revision:first.revision,offset:0}),first);
+    assert.throws(()=>open(publishDescription(id,description+'!'),{revision:first.revision,offset:0}),{status:409});
+  }
+  const id=key('provider');
+  assert.deepEqual(open(publishDescription(id,sources.literal.input)),sources.literal.exactDocument);
+  assert.deepEqual(open(publishDescription(id,undefined)),{profile:'rf-md-1',state:'unavailable'});
+  assert.deepEqual(open(publishDescription(id,'')),wire.documents.empty);
+  assert.deepEqual(open(publishDescription(id,'*'.repeat(1_048_577))),{profile:'rf-md-1',state:'oversized'});
+  assert.equal(fetch.mock.callCount(),0);
 });
 
 // @relation(RF-SW-TEST-REC-DOC-001, scope=line, role=Test)
@@ -78,7 +101,7 @@ test('hostile feed: only the scheduled feed is loaded, external Atom src is neve
   assert.equal(getDoc(db,rows.find(r=>r.kind==='summary').ref).markdown,'Offline summary');
 });
 
-// @relation(RF-SW-TEST-REC-DOC-003, scope=line, role=Test)
+// @relation(RF-SW-TEST-REC-DOC-003, RF-SW-TEST-DOC-008, scope=line, role=Test)
 test('warm v0 SQLite upgrade retains read placement, receipt and cursor; refreshes old validators once',async t=>{
   const dir=mkdtempSync(join(tmpdir(),'rec-doc-upgrade-'));
   const file=join(dir,'library.sqlite');

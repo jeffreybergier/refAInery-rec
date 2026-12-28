@@ -16,7 +16,7 @@ function library(t, items) {
   return db;
 }
 
-// @relation(RF-SW-TEST-REC-DOC-001, scope=line, role=Test)
+// @relation(RF-SW-TEST-REC-DOC-001, RF-SW-TEST-DOC-002, scope=line, role=Test)
 test('literal Atom text is neither Markdown nor an autolink, and XHTML resolves nearest explicit base', () => {
   const [literal, xhtml] = atom(`<entry xml:base="https://example.invalid/items/"><id>x</id><content>1. text&#13;&#10;&#10;https://example.invalid/a&#10;&#9; &amp;amp;</content></entry>
     <entry xml:base="https://example.invalid/items/"><id>y</id><link href="posts/page"/><content type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml"><a href="plain">Plain</a> <span xml:base="child/"><a href="a">A</a></span></div></content></entry>`);
@@ -28,7 +28,7 @@ test('literal Atom text is neither Markdown nor an autolink, and XHTML resolves 
   assert.equal(plainRss.body,'\\*plain\\*  \nnext');
 });
 
-// @relation(RF-SW-TEST-REC-DOC-001, scope=line, role=Test)
+// @relation(RF-SW-TEST-REC-DOC-001, RF-SW-TEST-DOC-004, scope=line, role=Test)
 test('HTML preserves nested lists, data cells, hard breaks and exact fenced code', () => {
   const {body} = rss('<ol start=3><li>first<ul><li>nested</li></ul></li></ol><p>One<br>Two</p><table><tr><th>Item</th><th>Value</th></tr><tr><td>Tea</td><td>500</td></tr></table><pre>\t`a```b`\n    Keep  </pre>');
   assert.match(body,/^3\. first\n {3,}- nested/);
@@ -39,7 +39,7 @@ test('HTML preserves nested lists, data cells, hard breaks and exact fenced code
   assert.match(body,/````\n\t`a```b`\n    Keep  \n````/);
 });
 
-// @relation(RF-SW-TEST-REC-DOC-002, scope=line, role=Test)
+// @relation(RF-SW-TEST-REC-DOC-002, RF-SW-TEST-DOC-005, scope=line, role=Test)
 test('active subtrees and trackers cannot populate an image map, even on fallback', () => {
   const fallback = rss('<img width="1px" height="1" alt="pixel" src="https://example.invalid/track"/><form><p>gone</p><img src="bad"/></form>');
   assert.deepEqual([fallback.kind, fallback.body, fallback.images], ['summary','Fallback',{}]);
@@ -81,8 +81,7 @@ test('changed body updates ref, not read state; media denies a wrong ref before 
   }),{status:404});
 });
 
-// @relation(RF-SW-TEST-REC-DOC-003, scope=line, role=Test)
-// @relation(RF-SW-DOC-007, scope=line, role=Test)
+// @relation(RF-SW-TEST-DOC-007, scope=line, role=Test)
 test('REC publishes scalar-aligned pages and validates doc-v1 selectors before serving', t => {
   const [item] = atom(`<entry><id>x</id><content>${'a'.repeat(65534)}日終</content></entry>`);
   const db = library(t,[item]);

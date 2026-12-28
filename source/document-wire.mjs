@@ -1,5 +1,5 @@
 import { key } from './identity.mts';
-import { canonical, profile, maxDocumentBytes } from './document-text.mts';
+import { canonical, literal, profile, maxDocumentBytes } from './document-text.mts';
 
 export const identifier = s => typeof s==='string' && /^[a-f0-9]{64}$/.test(s);
 export function demand(ok,status=400) {
@@ -30,6 +30,17 @@ export function publication(id, body, images, state) {
   return {ref:key(id,profile,state,body,ordered), body, images:JSON.stringify(ordered), descriptor};
 }
 // @relation(RF-SW-REC-DOC-002, scope=range_end)
+
+// Catalog adapters may publish supplied text through the same storage and page
+// contract as articles. This projection has no catalog, I/O, or action boundary.
+// @relation(RF-SW-REC-DOC-004, scope=range_start, role=Implementation)
+export function publishDescription(id, description) {
+  if (typeof description!=='string') return publication(id,'',{},'unavailable');
+  const text=canonical(description);
+  if (Buffer.byteLength(text)>maxDocumentBytes) return publication(id,'',{},'oversized');
+  return publication(id,literal(text),{},'ready');
+}
+// @relation(RF-SW-REC-DOC-004, scope=range_end)
 
 // @relation(RF-SW-DOC-007, scope=range_start, role=Implementation)
 function scalar(bytes, at) { return at===bytes.length || (bytes[at] & 0xc0)!==0x80; }

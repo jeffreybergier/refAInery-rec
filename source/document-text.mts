@@ -4,6 +4,7 @@ export const maxDocumentBytes = 2_097_152;
 export class ConversionLimit extends Error {}
 export const canonical = (value: string) => value.toWellFormed().replace(/\0/g, '\ufffd').replace(/\r\n?/g, '\n');
 
+// @relation(RF-SW-DOC-002, scope=line, role=Implementation)
 export function literal(value: string): string {
   const source = canonical(value);
   // Markdown paragraphs collapse extra blank lines and discard boundary LFs.

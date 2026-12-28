@@ -25,8 +25,10 @@ test('registered REC producer RPC preserves the doc-v1 wire and verifies selecto
 test('no catalog: descriptions do not introduce acquisition or playback RPCs', {timeout:15000}, async t=>{
   const {hub,close,id}=await assembled(); t.after(close);
   const before=(await hub.callModule('rec','rec.sync',{})).result;
+  const operationId='media-action-rejected';
   for (const method of ['rec.catalog','rec.description','rec.acquire','rec.play']) {
-    assert.equal((await hub.callModule('rec',method,{id,format:'doc-v1'})).status,404);
+    assert.equal((await hub.callModule('rec',method,{id,format:'doc-v1',operationId})).status,404);
   }
+  assert.equal((await hub.callModule('rec','rec.receipt',{operationId})).status,404);
   assert.deepEqual((await hub.callModule('rec','rec.sync',{})).result,before);
 });

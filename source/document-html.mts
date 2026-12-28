@@ -57,6 +57,7 @@ export function convertHtml(value: string | XmlNode['nodes'], base: string, link
   }
   let count=0, expansion=0;
   const charge = (bytes: number) => { if ((expansion+=bytes) > maxDocumentBytes) throw new ConversionLimit(); };
+  // @relation(RF-SW-DOC-005, scope=range_start, role=Implementation)
   function clean(n: RootContent, parentBase: string, depth=0, pre=false): ElementContent[] {
     if (++count > 60_000 || depth > 48) throw new ConversionLimit();
     if (n.type === 'text') return [text(n.value)];
@@ -81,6 +82,7 @@ export function convertHtml(value: string | XmlNode['nodes'], base: string, link
       const href=target(p.href,base,link);
       return !pre && href ? [element(name,children,{href})] : children;
     }
+    // @relation(RF-SW-DOC-005, scope=range_end)
     if (!allowed.has(name)) return [element('span',children)];
     const props: Element['properties']={};
     if (name==='ol') {
