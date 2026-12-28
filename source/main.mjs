@@ -56,13 +56,14 @@ async function run() {
   process.on('SIGHUP',()=>void reload());
   function dispatch(method,p) {
     switch (method) {
-      case 'rec.sync': return db.sync(p.cursor);
-      case 'rec.bodies': return db.bodies(p.refs);
+      case 'rec.sync': return db.sync(p.cursor,p);
+      case 'rec.bodies': return db.bodies(p.refs,p);
       case 'rec.item': return db.item(p.id);
       case 'rec.media': return media(db,p);
       case 'rec.read': return db.read(p);
       case 'rec.receipt': return db.receipt(p.operationId);
-      default: demand(false,404);
+      // @relation(RF-SW-REC-DOC-004, scope=line, role=Implementation)
+      default: demand(false,404); // No catalog, description lookup, or playback dispatch.
     }
   }
   await Promise.all([(async()=>{

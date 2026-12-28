@@ -37,9 +37,15 @@ On the workstation the user service is `refainery-rec.service`. Replace `subscri
 
 In `rec/settings.json`, set `refreshIntervalMinutes` to an integer from 1 through 1440 (default 15). Edit the source, preview the diff and apply this target. REC reloads the file between collection rounds or on SIGHUP. A change reschedules successful feeds from their last success, not from the edit time. Failures retain their independent backoff and Retry-After deadlines. Missing or invalid settings retain the last valid interval across restarts. Keep `module.key` and `subscriptions.opml` out of Git.
 
-In V1 the publisher must supply UTF-8 RSS/Atom; there is no website extraction. Responses are limited to 4 MiB. Articles over 256 KiB are shortened and labeled as summaries. Identity is scoped by the subscription URL and uses publisher ID, then link, then title/date (plus body if untitled). A changed fallback fingerprint can create another article.
+Publishers must supply UTF-8 RSS/Atom; feed responses are limited to 4 MiB. REC uses the first usable supplied full content or summary. It never fetches an article page or an external Atom content source. Titles and previews are plain text. Item identity is scoped by subscription URL and uses publisher ID, then link, then the historical title/date fallback (including the old body fingerprint if untitled). Updating a conversion does not change that identity; a publisher changing the inputs of a fallback fingerprint still can.
 
 The server retains text versions and receipts; monitor disk space and back up SQLite consistently. HELM hydrates the newest 256 texts in batches of up to eight, and fetches older articles on demand. Its 128 MiB text budget excludes a pinned selection. Visible image references go through REC; only bounded JPEG/PNG responses are returned. Text remains available without the image. A bulk mark-read uses the displayed revision and may be rejected if the library changed; check the updated list and retry rather than silently marking new arrivals.
+
+## Document Read v1
+
+- `rec.sync` with `format: "doc-v1"` adds a `document` descriptor to each item without changing its ID, `ref`, cursor or receipt model. `rec.bodies` returns `{ref,document}` per requested ref. Continue with exactly one ref and both `revision` and `offset`. Offsets are UTF-8 bytes; pages stop at a scalar boundary within 64 KiB. Responses stay within 1 MiB of serialized JSON by returning descriptors for entries that cannot fit with their first page. Bodies over 2 MiB or beyond conversion resource limits are `oversized`, not truncated summaries; link-only is `unavailable`.
+- The `rf-md-1` conversion uses a bounded, filtered HTML/XHTML tree; text inputs are escaped literally and exact preformatted samples use fenced blocks. Conversion does no I/O. Media requests with `ref` must match the current item, document declaration and original asset map; they still go through the existing public-address, size and image-format checks. Prior V1 text refs are immutable and remain readable; their old media refs are not accepted. REC has no media catalog or playback/description acquisition route.
+- Existing body rows and receipts are preserved. The first V1 startup clears old feed validators and queues an unconditional refresh within the existing collection limits and backoff. Legacy refs are still readable on legacy routes but are not V1 documents. If the publisher no longer supplies the content, the legacy representation remains available without being relabeled. Legacy body responses keep the smaller 256 KiB text limit for existing clients.
 
 ## Development contract
 
@@ -47,10 +53,10 @@ The server retains text versions and receipts; monitor disk space and back up SQ
 - Use the existing NOC v2 module protocol and HELM shared C interfaces. Keep transport outside parsing and storage. Persist an explicit desired state, e.g. `{ operationId, id, read: true }`, never a toggle. Validate exact identifiers, types and bounds before writing. Keep the receipt, state and change atomic.
 - Preserve authentication and readable data on failure. Never commit personal settings, OPML, credentials, runtime databases or replicas.
 
-Run `npm ci` and `npm test` inside this repository for standalone checks. For integration, use sibling `refAInery-noc`, `refAInery-helm` and `refAInery-mess` checkouts with their dependencies installed. Run these commands from their common parent:
+Run `npm ci`, `npm run check`, and `npm test` here for standalone checks. Node 22.19+ loads the erasable `.mts` policy modules directly; `npm run check` type-checks them without emitting build artifacts. The HTML parser, conversion and Markdown serializer packages are exact-pinned in `package.json` and the lockfile. Run `npm run test:documents` with the sibling SPEC worktree for the shared byte, conversion, migration and hostile fixtures. For integration, use sibling `refAInery-noc`, `refAInery-helm` and `refAInery-mess` checkouts with their dependencies installed. Run these commands from their common parent:
 
 ```sh
-node --test refAInery-rec/tests/integration.mjs
+node --test refAInery-rec/tests/integration.mjs refAInery-rec/tests/document-rpc.mjs
 make -C refAInery-helm -j4 test analyze
 (cd refAInery-helm && bash scripts/test_noc_fixture.sh)
 (cd refAInery-helm && podman compose run --rm wasm-preview system-test)
