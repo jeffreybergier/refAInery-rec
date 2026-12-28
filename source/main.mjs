@@ -138,8 +138,8 @@ async function run() {
     process.on('SIGHUP',hup);
     function dispatch(method,p,deliverySignal) {
       switch (method) {
-        case 'rec.sync': return db.sync(p.cursor);
-        case 'rec.bodies': return db.bodies(p.refs);
+        case 'rec.sync': return db.sync(p.cursor,p);
+        case 'rec.bodies': return db.bodies(p.refs,p);
         case 'rec.item': return db.item(p.id);
         case 'rec.media': return media(db,p);
         case 'rec.read': return db.read(p);

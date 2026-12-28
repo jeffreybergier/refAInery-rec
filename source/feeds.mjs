@@ -1,8 +1,10 @@
 import { SaxesParser } from 'saxes';
 import { parseFragment } from 'parse5';
-import { createHash } from 'node:crypto';
+import { key } from './identity.mts';
+import { convertHtml } from './document-html.mts';
+import { canonical, literal, maxDocumentBytes, profile } from './document-text.mts';
 
-export const key = (...parts) => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+export { key } from './identity.mts';
 export function link(value, base) {
   if (!value?.trim()) return '';
   try {
@@ -12,7 +14,7 @@ export function link(value, base) {
   return '';
 }
 const check = ok => { if (!ok) throw new Error('Invalid feed or subscriptions'); };
-const compact = (s, max=256) => Array.from(s.replace(/\s+/g,' ').trim()).slice(0,max).join('');
+const compact = (s, max=256) => Array.from(s.replace(/\s+/g,' ').trim().slice(0,max*2)).slice(0,max).join('');
 function xml(input, base) {
   check(Buffer.byteLength(input) <= 4194304);
   const parser = new SaxesParser();
@@ -26,6 +28,8 @@ function xml(input, base) {
     const split=name.indexOf(':');
     const ns=Object.create(parent.ns ?? null);
     for (const [k,v] of Object.entries(a)) if (k.startsWith('xmlns:')) ns[k.slice(6)]=v;
+    if (a.xmlns!==undefined) ns['']=a.xmlns;
+    const namespace=ns[split>0 ? name.slice(0,split) : ''];
     // RSS in the wild often uses undeclared content:encoded. Resolve known
     // names without requiring the entire document to be namespace-correct.
     if (split>0) {
@@ -33,7 +37,9 @@ function xml(input, base) {
       if (uri==='http://www.w3.org/2005/Atom' || uri==='http://www.w3.org/1999/xhtml') name=local;
       if (uri==='http://purl.org/rss/1.0/modules/content/') name='content:'+local;
     }
-    const node = { name:name.toLowerCase(), ns, a, nodes:[], base:link(a['xml:base'],parent.base) || parent.base };
+    const ownBase = link(a['xml:base'],parent.base);
+    const node = { name:name.toLowerCase(), ns, namespace, a, nodes:[], base:ownBase || parent.base,
+      explicitBase:!!ownBase || parent.explicitBase };
     parent.nodes.push(node);
     stack.push(node);
   });
@@ -81,7 +87,9 @@ export function subscriptions(input) {
 // @relation(RF-SW-REC-004, scope=range_start, role=Implementation)
 const escape = s => s.replace(/[\\*_`[\]<>!#~|]/g,'\\$&').replace(/^(\s*)([-+])/gm,'$1\\$2');
 const hidden = new Set(['script','style','svg','iframe','object','embed','form','template','noscript','audio','video','head']);
-function markdown(node, atom, base, images) {
+// Frozen v0 projection: this is used only to reproduce old fallback keys.
+// Never publish these bytes, or use this image map for a new body.
+function legacyMarkdown(node, atom, base, images) {
   if (!node) return '';
   if (atom && !['html','xhtml','text/html','application/xhtml+xml'].includes(node.a.type)) return escape(text(node).trim());
   const tree = node.nodes.some(n => n.name) ? node : parseFragment(text(node));
@@ -125,6 +133,27 @@ function markdown(node, atom, base, images) {
   return render(tree).replace(/\n{3,}/g,'\n\n').trim();
 }
 
+const htmlType = type => ['html','xhtml','text/html','application/xhtml+xml'].includes(type);
+function html(node, base, illustrations) {
+  const value = node.nodes.some(n=>n.name) ? node.nodes : text(node);
+  return convertHtml(value,base,link,illustrations);
+}
+function normalize(node, atom, base) {
+  if (!node || atom && node.a.src !== undefined) return {body:'',summary:'',images:{}};
+  const type=node.a.type?.trim().toLowerCase();
+  if (htmlType(type) || (!atom && !type)) return html(node,base);
+  // Content with an unsupported MIME type (e.g. base64 binary) is not prose.
+  if (type && !['text','text/plain'].includes(type)) return {body:'',summary:'',images:{}};
+  const raw = canonical(text(node));
+  const summary = compact(raw,180);
+  if (!summary) return {body:'',summary,images:{}};
+  if (Buffer.byteLength(raw)>maxDocumentBytes) return {body:'',summary,images:{},oversized:true};
+  const body = literal(raw);
+  return Buffer.byteLength(body)>maxDocumentBytes ? {body:'',summary,images:{},oversized:true} : {body,summary,images:{}};
+}
+
+// @relation(RF-SW-REC-DOC-001, scope=range_start, role=Implementation)
+// @relation(RF-SW-REC-DOC-003, scope=range_start, role=Implementation)
 export function feed(input, source, base=source) {
   const root = xml(input,base), atom = root.name === 'feed';
   const channel = atom || root.name === 'rdf:rdf' ? root : root.name === 'rss' && child(root,'channel');
@@ -136,23 +165,46 @@ export function feed(input, source, base=source) {
     const target = children(n,'link').find(c => !c.a.rel || c.a.rel === 'alternate');
     const url = link(atom ? target?.a.href : text(target),target?.base);
     const titleNode=child(n,'title');
-    const title = compact(atom && titleNode?.a.type==='html' ? markdown(titleNode,true,base,{})
-      .replace(/[*`\\]/g,'') : field(n,'title'));
+    const title = compact(atom && htmlType(titleNode?.a.type) ? html(titleNode,titleNode.base,false).summary : field(n,'title'));
     const date = field(n,'published') || field(n,'pubdate') || field(n,'dc:date') || field(n,'updated');
     const guid = field(n,atom?'id':'guid');
-    const images = {};
     const full = child(n,atom?'content':'content:encoded'), summary = child(n,atom?'summary':'description');
-    const convert = c => markdown(c,atom,c?.a['xml:base'] ? c.base : url || n.base,images);
-    let body = convert(full), kind = 'full';
-    if (!body) { body = convert(summary); kind = body ? 'summary' : 'link'; }
-    if (!url && !body && !title) continue;
-    if (Buffer.byteLength(body)>262144) { body = Array.from(body).slice(0,64000).join('')+'…'; kind='summary'; }
-    const id = key(source, guid ? ['id',guid] : url ? ['link',url] : ['fallback',title,date,title ? '' : body]);
-    items.push({ id, source:key(source), title:title || '(Untitled)', url, kind, body, images,
-      author:compact(atom ? field(child(n,'author') || child(channel,'author') || n,'name') :
+    const convert = c => normalize(c,atom,c?.explicitBase ? c.base : url || n.base);
+    let result = convert(full), kind = 'full';
+    if (!result.body && !result.oversized) {
+      result = convert(summary);
+      kind = result.body || result.oversized ? 'summary' : 'link';
+    }
+    if (!url && kind==='link' && !title && !guid) continue;
+    let identity;
+    if (guid || url) identity = guid ? ['id',guid] : ['link',url];
+    else {
+      const oldTitle = compact(atom && titleNode?.a.type==='html' ? legacyMarkdown(titleNode,true,base,{})
+        .replace(/[*`\\]/g,'') : field(n,'title'));
+      let oldBody = '';
+      if (!oldTitle) {
+        const oldImages = {};
+        const old = c => legacyMarkdown(c,atom,c?.a['xml:base'] ? c.base : n.base,oldImages);
+        try {
+          oldBody = old(full) || old(summary);
+          if (Buffer.byteLength(oldBody)>262144) oldBody=Array.from(oldBody).slice(0,64000).join('')+'…';
+        } catch {
+          // v0 could not store this item; use raw alternatives, not V1 bytes.
+          oldBody = key(text(full),text(summary));
+        }
+        if (!oldBody && !title) oldBody=key(text(full),text(summary));
+      }
+      identity = ['fallback',oldTitle,date,oldBody];
+    }
+    const id = key(source, identity);
+    const state = result.oversized ? 'oversized' : kind==='link' ? 'unavailable' : 'ready';
+    items.push({ id, source:key(source), title:title || '(Untitled)', url, kind, body:result.body, images:result.images,
+      profile, state, author:compact(atom ? field(child(n,'author') || child(channel,'author') || n,'name') :
         field(n,'author') || field(n,'dc:creator'),96), published:Date.parse(date) || 0,
-      summary:compact(body.slice(0,4096).replace(/!?\[([^\[\]]*)\]\([^)]*\)/g,'$1').replace(/[*#`\\]/g,''),180) });
+      summary:compact(result.summary,180) });
   }
   return items;
 }
+// @relation(RF-SW-REC-DOC-003, scope=range_end)
+// @relation(RF-SW-REC-DOC-001, scope=range_end)
 // @relation(RF-SW-REC-004, scope=range_end)

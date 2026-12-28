@@ -2,10 +2,10 @@ import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { key, subscriptions } from './feeds.mjs';
 
-export function demand(ok,status=400) {
-  if (!ok) throw Object.assign(new Error('REC request rejected'),{status});
-}
-const identifier = s => typeof s==='string' && /^[a-f0-9]{64}$/.test(s);
+import { profile } from './document-text.mts';
+import { batch, continuation, demand, identifier, jsonBytes, legacyPage, maxResponseBytes, page,
+  publication, selector, unavailable } from './document-wire.mjs';
+export { demand } from './document-wire.mjs';
 const operation = s => typeof s==='string' && /^[a-zA-Z0-9_-]{8,128}$/.test(s);
 function folders(paths) {
   const rows = new Map();
@@ -62,6 +62,18 @@ export class Library {
       CREATE TABLE IF NOT EXISTS current(id TEXT PRIMARY KEY,seq INTEGER);
       CREATE TABLE IF NOT EXISTS bodies(ref TEXT PRIMARY KEY,body TEXT,images TEXT);
       CREATE TABLE IF NOT EXISTS receipts(op TEXT PRIMARY KEY,payload TEXT,result TEXT);`);
+    // @relation(RF-SW-REC-DOC-003, scope=range_start, role=Implementation)
+    this.atomic(()=>{
+      this.db.exec(`CREATE TABLE IF NOT EXISTS document_bodies(ref TEXT PRIMARY KEY,descriptor TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS document_upgrades(profile TEXT PRIMARY KEY);`);
+      if (this.db.prepare('INSERT OR IGNORE INTO document_upgrades VALUES(?)').run(profile).changes) {
+        // One unconditional refresh per old validator set. Normal due limits,
+        // retries, and backoff still apply, including to disabled sources.
+        this.db.exec(`UPDATE sources SET etag=NULL, modified=NULL,
+          due=CASE WHEN failures=0 THEN 0 ELSE due END WHERE etag IS NOT NULL OR modified IS NOT NULL;`);
+      }
+    });
+    // @relation(RF-SW-REC-DOC-003, scope=range_end)
     this.intervalMs=this.db.prepare('SELECT minutes FROM schedule').get().minutes*60000;
     this.epoch=this.db.prepare('SELECT epoch FROM identity').get()?.epoch;
     if (!this.epoch) {
@@ -197,14 +209,32 @@ export class Library {
     this.atomic(()=>{
       const source=this.get(s.id);
       if (!source?.active) return;
-      for (const {body,images,...item} of items || []) {
-        const prev=this.get(item.id), ref=key(item.id,body,images);
-        this.db.prepare('INSERT OR IGNORE INTO bodies VALUES(?,?,?)').run(ref,body,JSON.stringify(images));
+      // @relation(RF-SW-REC-DOC-002, scope=range_start, role=Implementation)
+      // @relation(RF-SW-REC-DOC-003, scope=range_start, role=Implementation)
+      for (const {body,images,profile:inputProfile,state,...item} of items || []) {
+        demand(inputProfile===profile,503);
+        const prev=this.get(item.id);
+        let ref;
+        if (state==='unavailable' && prev && this.db.prepare("SELECT 1 FROM bodies WHERE ref=? AND body<>''").get(prev.ref)) {
+          // The feed no longer supplies usable material. Keep the old copy
+          // and its preview without upgrading a legacy ref to current.
+          ref=prev.ref;
+          item.kind=prev.kind;
+          item.summary=prev.summary;
+        } else {
+          const doc=publication(item.id,body,images,state);
+          ref=doc.ref;
+          this.db.prepare('INSERT OR IGNORE INTO bodies VALUES(?,?,?)').run(ref,doc.body,doc.images);
+          this.db.prepare('INSERT OR IGNORE INTO document_bodies VALUES(?,?)').run(ref,JSON.stringify(doc.descriptor));
+        }
         this.put({type:'item',...item,ref,received:prev?.received ?? now,read:prev?.read ?? false});
       }
+      // @relation(RF-SW-REC-DOC-003, scope=range_end)
+      // @relation(RF-SW-REC-DOC-002, scope=range_end)
       this.put({...source,success:now,failed:false});
       this.db.prepare(`UPDATE sources SET due=?,failures=0,etag=?,modified=? WHERE id=?`).run(
-        now+this.intervalMs,headers.etag ?? (items ? null : s.etag),headers['last-modified'] ?? (items ? null : s.modified),s.id);
+        now+this.intervalMs,headers.etag ?? (items ? null : s.etag ?? null),
+        headers['last-modified'] ?? (items ? null : s.modified ?? null),s.id);
     });
   }
   fail(s,now,retry=0) {
@@ -221,32 +251,58 @@ export class Library {
     demand(item?.type==='item',404);
     return item;
   }
-  bodies(refs) {
-    demand(Array.isArray(refs) && refs.length>0 && refs.length<=16 && refs.every(identifier));
+  // @relation(RF-SW-DOC-007, scope=range_start, role=Implementation)
+  bodies(refs,params={}) {
+    const v1=selector(params,['refs','format','revision','offset']);
+    demand(Array.isArray(refs) && refs.length>0 && refs.length<=16 && [...refs].every(identifier));
+    if (v1) {
+      const request=continuation(params.revision,params.offset,refs.length);
+      const get=this.db.prepare('SELECT body,descriptor FROM bodies JOIN document_bodies USING(ref) WHERE ref=?');
+      return batch(refs.map(ref=>{
+        const row=get.get(ref);
+        demand(row,404);
+        const descriptor=JSON.parse(row.descriptor);
+        return {ref,descriptor,document:page(row.body,descriptor,request)};
+      }));
+    }
+    demand(params.revision===undefined && params.offset===undefined);
     const bodies=[];
     let bytes=0;
     for (const ref of refs) {
       const row=this.db.prepare('SELECT ref,body FROM bodies WHERE ref=?').get(ref);
       demand(row,404);
-      bytes+=Buffer.byteLength(JSON.stringify(row));
+      row.body=legacyPage(row.body);
+      bytes+=jsonBytes(row);
       if (bytes>1500000 && bodies.length) break;
       bodies.push(row);
     }
     return {bodies};
   }
-  image(id,asset) {
-    demand(identifier(asset));
+  // @relation(RF-SW-DOC-007, scope=range_end)
+  // @relation(RF-SW-REC-DOC-002, scope=range_start, role=Implementation)
+  image(id,asset,params={}) {
+    const v1=selector(params,['id','asset','format','ref']);
+    demand(identifier(asset) && (!v1 && params.ref===undefined || identifier(params.ref)));
     const {ref}=this.item(id);
-    const url=JSON.parse(this.db.prepare('SELECT images FROM bodies WHERE ref=?').get(ref).images)[asset];
+    if (params.ref!==undefined) {
+      demand(params.ref===ref,404);
+      const row=this.db.prepare('SELECT descriptor FROM document_bodies WHERE ref=?').get(ref);
+      demand(row && JSON.parse(row.descriptor).assets?.includes(asset),404);
+    }
+    const row=this.db.prepare('SELECT images FROM bodies WHERE ref=?').get(ref);
+    const url=row && JSON.parse(row.images)[asset];
     demand(url,404);
     return url;
   }
+  // @relation(RF-SW-REC-DOC-002, scope=range_end)
   head() { return this.db.prepare('SELECT max(seq) AS seq FROM changes').get().seq; }
   // @relation(RF-SW-REC-006, scope=range_start, role=Implementation)
   // Snapshot pages select the latest version of each key at the same high-water
   // mark. Later edits cannot move a row across that boundary. Bodies live apart.
-  sync(cursor='') {
+  sync(cursor='',params={}) {
+    const v1=selector(params,['cursor','format']);
     demand(typeof cursor==='string' && cursor.length<=128);
+    if (v1 && cursor) demand(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}:\d{1,15}(?::\d{1,15})?$/.test(cursor));
     const head=this.head();
     const match=/^([a-f0-9-]{36}):(\d{1,15})(?::(\d{1,15}))?$/.exec(cursor);
     const valid=match && match[1]===this.epoch && +match[2]<=+(match[3] || head) && +(match[3] || head)<=head;
@@ -256,11 +312,22 @@ export class Library {
       (SELECT 1 FROM changes n WHERE n.id=c.id AND n.seq>c.seq AND n.seq<=?) ORDER BY seq LIMIT 100` :
       'SELECT seq,data FROM changes WHERE seq>? AND seq<=? ORDER BY seq LIMIT 100';
     const rows=[];
-    let bytes=0;
+    let bytes=0, projected=0;
+    const descriptor=v1 && this.db.prepare('SELECT descriptor FROM document_bodies WHERE ref=?');
     for (const row of this.db.prepare(query).iterate(seq,until,...(snapshot?[until]:[]))) {
       bytes+=Buffer.byteLength(row.data);
       if (bytes>512000 && rows.length) break;
-      rows.push(JSON.parse(row.data)); seq=row.seq;
+      const value=JSON.parse(row.data);
+      if (v1) {
+        if (value.type==='item') {
+          const doc=descriptor.get(value.ref);
+          value.document=doc ? JSON.parse(doc.descriptor) : unavailable;
+        }
+        projected+=jsonBytes(value)+1;
+        // Allow room for the unchanged sync wrapper and longest cursor.
+        if (projected>maxResponseBytes-512) { demand(rows.length,503); break; }
+      }
+      rows.push(value); seq=row.seq;
     }
     const more=seq<until;
     return {snapshot,reset:!!cursor && !valid,more,rows,cursor:`${this.epoch}:${seq}`+(snapshot && more ? `:${until}` : '')};

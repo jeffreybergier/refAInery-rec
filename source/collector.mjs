@@ -92,11 +92,16 @@ function dimensions(buf,mime) {
   }
   return [0,0];
 }
-export async function media(db,{id,asset},load=download) {
-  const {bytes,status,headers}=await load(db.image(id,asset));
+// @relation(RF-SW-REC-DOC-002, scope=range_start, role=Implementation)
+export async function media(db,params,load=download) {
+  const resolveImage=()=>db.image(params.id,params.asset,params);
+  const {bytes,status,headers}=await load(resolveImage());
+  // A refresh can revoke the ref while the bounded proxy request is in flight.
+  if (params.ref!==undefined) resolveImage();
   demand(status===200 && bytes && bytes.length<=2097152,404);
   const mime=headers['content-type']?.split(';')[0].toLowerCase();
   const [w,h]=dimensions(bytes,mime);
   demand(w && h && w<=4096 && h<=4096 && w*h<=1048576,404);
   return {mime,data:bytes.toString('base64')};
 }
+// @relation(RF-SW-REC-DOC-002, scope=range_end)
