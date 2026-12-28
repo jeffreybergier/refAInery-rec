@@ -11,7 +11,7 @@ test('nested OPML, distinct placements and fail-closed parsing', () => {
   assert.deepEqual(s.paths,[['日本','News'],[]]);
   assert.deepEqual(subscriptions(opml('')),[]);
   assert.equal(subscriptions(opml(`${leaf}<outline xmlUrl="${url}#other"/>`)).length,1);
-  for (const bad of ['<opml/>',opml('<outline>'),`<!DOCTYPE opml>${opml('')}`,opml('<outline xmlUrl="file:///tmp"/>'),opml('<outline type="rss"/>')])
+  for (const bad of ['<opml/>',opml('<outline>'),`<!DOCTYPE opml>${opml('')}`,opml('<outline xmlUrl="file:fixture.xml"/>'),opml('<outline type="rss"/>')])
     assert.throws(() => subscriptions(bad));
 });
 // @relation(RF-SWT-REC-002, scope=line, role=Test)

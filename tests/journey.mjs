@@ -5,7 +5,9 @@ import { writeFile } from 'node:fs/promises';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-const dir=process.argv[2];
+import { checkoutPath } from '../source/paths.mjs';
+const dir=process.argv[2] && checkoutPath(process.argv[2]);
+const shots=dir || (process.env.REC_TEST_SHOTS && checkoutPath(process.env.REC_TEST_SHOTS));
 const app=await assembled(dir);
 try {
   const {local,remote,pat,id,hub}=app;
@@ -30,7 +32,6 @@ try {
   }};
   // @relation(RF-SYST-REC-001, RF-SYST-REC-002, scope=line, role=Test)
   await withBrowser(async({driver:d})=>{
-    const shots=dir || process.env.REC_TEST_SHOTS;
     async function capture(name) {
       if (shots) await writeFile(join(shots,name+'.png'),(await d.capture()).png);
     }

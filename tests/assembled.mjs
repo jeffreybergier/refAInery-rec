@@ -1,7 +1,7 @@
 // Optional integration: sibling HELM/NOC checkouts, no real credentials or subscriptions.
 import { mkdtemp, mkdir, writeFile, rm, readFile } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
-import { join, resolve } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -35,8 +35,11 @@ export async function assembled(tlsDir) {
   db.configure(xml); db.receive(source,items,{},Date.now());
   db.db.exec('UPDATE sources SET due=8000000000000000'); db.close();
   const hub=await listenForFloor({port:0,key:credential(),modules:{rec:key}});
-  const child=spawn(process.execPath,['source/main.mjs'],{cwd:root,env:{REFAINERY_CONFIG_DIR:join(dir,'config'),
-    REFAINERY_STATE_DIR:join(dir,'state'),REFAINERY_NOC_MODULE_PORT:String(hub.port)},stdio:'ignore'});
+  const child=spawn(process.execPath,['source/main.mjs'],{cwd:root,env:{
+    REFAINERY_CONFIG_DIR:relative(root,join(dir,'config')),
+    REFAINERY_STATE_DIR:relative(root,join(dir,'state')),
+    REFAINERY_NOC_MODULE_PORT:String(hub.port)
+  },stdio:'ignore'});
   let app,peers;
   const close=async()=>{
     await app?.close(); pats.close(); peers?.close();

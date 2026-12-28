@@ -1,4 +1,11 @@
 node_modules/
+
+# Local configuration, subscription exports, state and fixture credentials.
+settings.json
+*.[oO][pP][mM][lL]
 *.sqlite*
 *.key
-subscriptions.opml
+*.pem
+noc.profile
+.env
+.env.*

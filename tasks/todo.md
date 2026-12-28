@@ -9,8 +9,8 @@ See [plan.md](plan.md) and [StrictDoc verification](../../refAInery-spec/require
 - [x] rec-05 — protected and local NOC routes, validation, unavailability and two-reader integration
 - [x] rec-06 — HELM staged replacement, body reuse, optimistic outbox and Sync Status
 - [x] rec-07 — shared Markdown rendering, safe links and mixed English/Japanese text
-- [x] rec-08 — three factory rooms in both themes, folder and feed scopes, stable deep windows, read-only opening, canonical destinations and no REC Refresh button
+- [x] rec-08 — three factory rooms in both themes, collections above alphabetical feeds, aligned unread counts, folder and feed scopes, stable deep windows, read-only opening, canonical destinations and no REC Refresh button
 - [x] rec-09 — offline text hydration, item-scoped media path, bounds and decoder checks
 - [x] Host tests, static analysis, transport fixtures, normal and fixture Podman builds for both targets, `scripts/test-all.mjs --with-spec`, both chezmoi profile renders
 - [x] Isolated `pw` and disposable iOS 6: browse, disconnect, open cached article, restart offline, reconnect, observe browser, mark unread offline on WASM, reload and watch iOS change. Verify folder mark-read and the summary distinction. See local `refAInery-helm/build/rec-verification/` for screenshots.
-- [x] Local deployment: idle NOC restart, REC user service, regular HELM bundle verified byte-for-byte, no push. No user OPML supplied; production starts in setup. No live publisher, physical device or production subscription writes used as test fixtures.
+- [x] Local deployment: idle NOC restart, REC user service, regular HELM bundle verified byte-for-byte. Verified setup without subscriptions. No live publisher, physical device or production subscription writes used as test fixtures.

@@ -1,13 +1,30 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, mkdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, writeFileSync, mkdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { spawn } from 'node:child_process';
+import { join, relative } from 'node:path';
+import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { randomBytes } from 'node:crypto';
 import { WebSocketServer } from 'ws';
 import { DatabaseSync } from 'node:sqlite';
+
+const checkout=join(import.meta.dirname,'..');
+// @relation(RF-SWT-REC-001, scope=line, role=Test)
+test('reject missing or absolute data roots before creating state',t=>{
+  const root=mkdtempSync(join(tmpdir(),'rec-'));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const config=join(root,'config'), state=join(root,'state');
+  const cfg=relative(checkout,config), db=relative(checkout,state);
+  for (const [configDir,stateDir] of [[config,db],[cfg,state],['',db],[cfg,'']]) {
+    const result=spawnSync(process.execPath,['source/main.mjs'],{cwd:checkout,timeout:3000,env:{
+      REFAINERY_CONFIG_DIR:configDir,REFAINERY_STATE_DIR:stateDir,XDG_CONFIG_HOME:config,XDG_STATE_HOME:state
+    }});
+    assert.equal(result.status,1);
+    assert.equal(existsSync(state),false);
+    assert.ok(!result.stderr.toString().includes(root));
+  }
+});
 
 // @relation(RF-SWT-REC-001, scope=line, role=Test)
 test('isolated process: setup, configuration reload and no private listener',{timeout:10000},async t=>{
@@ -17,7 +34,12 @@ test('isolated process: setup, configuration reload and no private listener',{ti
   const dir=join(root,'cfg','rec'); mkdirSync(dir,{recursive:true,mode:0o700});
   writeFileSync(join(dir,'module.key'),randomBytes(32).toString('hex'),{mode:0o600});
   writeFileSync(join(dir,'settings.json'),'{"refreshIntervalMinutes":25}');
-  const proc=spawn(process.execPath,['source/main.mjs'],{env:{REFAINERY_CONFIG_DIR:join(root,'cfg'),REFAINERY_STATE_DIR:join(root,'state'),REFAINERY_NOC_MODULE_PORT:String(hub.address().port)}});
+  // Deliberately start in tests/, not the checkout root.
+  const proc=spawn(process.execPath,['../source/main.mjs'],{cwd:import.meta.dirname,env:{
+    REFAINERY_CONFIG_DIR:relative(checkout,join(root,'cfg')),
+    REFAINERY_STATE_DIR:relative(checkout,join(root,'state')),
+    REFAINERY_NOC_MODULE_PORT:String(hub.address().port)
+  }});
   t.after(()=>proc.kill());
   const [ws]=await Promise.race([once(hub,'connection'),once(proc,'exit').then(()=>{throw Error('startup failed');})]);
   const receive=async()=>JSON.parse((await once(ws,'message'))[0]);
