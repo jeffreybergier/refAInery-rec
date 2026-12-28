@@ -80,6 +80,16 @@ async function probe(tools, file, signal, expected, complete = false) {
     } else if (s.codec_name !== 'aac' || s.profile !== 'LC' || ![1, 2].includes(s.channels)
         || !(+s.sample_rate > 0 && +s.sample_rate <= 48000)) throw invalid();
   }
+  if (complete) {
+    // Stream copy preserves the timelines. Reject a mux with substantial
+    // leading/trailing single-track playback; allow normal encoder padding.
+    const [a, b] = info.streams.map(s => {
+      const start = Number(s.start_time) * 1000;
+      return { start, end: start + durationMs(s.duration) };
+    });
+    const aligned = (x, y) => Math.abs(x - y) <= 250;
+    if (!aligned(a.start, b.start) || !aligned(a.end, b.end)) throw invalid();
+  }
   return durationMs(info.format.duration);
 }
 

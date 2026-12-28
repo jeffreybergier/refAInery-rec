@@ -2,7 +2,8 @@ export const a = 'aaaaaaaaaaa';
 export const b = 'bbbbbbbbbbb';
 export const sentinel = 'REC-SYNTHETIC-COOKIE';
 export const jar = (value = sentinel, expires = 0) => '# Netscape HTTP Cookie File\n'
-  + `.youtube.com\tTRUE\t/\tTRUE\t${expires}\tSAPISID\t${value}\n`;
+  + `.youtube.com\tTRUE\t/\tTRUE\t${expires}\tSAPISID\t${value}\n`
+  + `.youtube.com\tTRUE\t/\tTRUE\t${expires}\tLOGIN_INFO\t${value}-login\n`;
 export const saved = 'PLsaved0000000000';
 export const empty = 'PLprivateEmpty000';
 export const art = 'A'.repeat(36);

@@ -1,6 +1,7 @@
 """No sockets: replay minimal Innertube pages into the actual yt-dlp tab iterator."""
 import importlib.util
 import io
+import socket
 import sys
 from contextlib import redirect_stderr
 from yt_dlp import YoutubeDL
@@ -8,6 +9,14 @@ from yt_dlp.networking import Response
 from yt_dlp.networking.exceptions import HTTPError
 from yt_dlp.utils import ExtractorError
 
+
+def no_network(*args, **kwargs):
+    raise AssertionError('Unexpected real network access')
+
+
+socket.socket.connect = no_network
+socket.socket.connect_ex = no_network
+socket.getaddrinfo = no_network
 
 status_code = 429
 retry_after = '86400'
@@ -31,7 +40,8 @@ for status_code, retry_after in [(429, '86400'), (503, 'Fri, 01 Jan 2027 15:00:0
             pass
         assert stderr.getvalue().strip() == f'REC-RETRY-AFTER: {retry_after}'
 
-cli_ydl = YoutubeDL({'quiet': True, 'allowed_extractors': [r'youtube:tab(?:\+rec-observer)?']})
+cli_ydl = YoutubeDL({'quiet': True, 'simulate': True, 'extract_flat': True,
+                     'allowed_extractors': [r'youtube:tab(?:\+rec-observer)?']})
 assert 'YoutubeTab' in cli_ydl._ies and isinstance(cli_ydl.get_info_extractor('YoutubeTab'), module.RecTabIE)
 base_tab = module.RecTabIE.__wrapped__
 responses = []
@@ -82,6 +92,39 @@ responses.append(append([{'lockupViewModel': {
     'contentType': 'LOCKUP_CONTENT_TYPE_PLAYLIST', 'contentId': 'PLowned0000000000',
 }}]))
 assert [x['id'] for x in extractor()._entries(index, 'playlists', {}, None, None)] == ['PLsaved0000000000', 'PLowned0000000000']
+# Route the actual account URLs through yt-dlp selection and extraction, but
+# replace the webpage and Innertube data with fixture responses.
+urls = {
+    'https://www.youtube.com/feed/playlists': ('playlists', index),
+    'https://www.youtube.com/playlist?list=WL': ('WL', initial([raw_video('aaaaaaaaaaa')])),
+    'https://www.youtube.com/playlist?list=LL': ('LL', initial([raw_video('bbbbbbbbbbb')])),
+}
+base_tab._extract_webpage = lambda _self, url, *_args, **_kwargs: ('', {
+    'contents': {'twoColumnBrowseResultsRenderer': {'tabs': [
+        {'tabRenderer': {'selected': True, **urls[url][1]}},
+    ]}},
+    'responseContext': {'mainAppWebResponseContext': {'loggedOut': False}},
+})
+base_tab.extract_ytcfg = lambda *_args: {'LOGGED_IN': True}
+for url, (expected_id, _) in urls.items():
+    if expected_id == 'playlists':
+        responses.append(append([{'lockupViewModel': {
+            'contentType': 'LOCKUP_CONTENT_TYPE_PLAYLIST', 'contentId': 'PLowned0000000000',
+        }}]))
+    result = cli_ydl.sanitize_info(cli_ydl.extract_info(url, download=False))
+    assert result['_type'] == 'playlist' and result['extractor_key'] == 'YoutubeTab'
+    assert result['id'] == expected_id
+    assert len(result['entries']) == result['playlist_count'] == (2 if expected_id == 'playlists' else 1)
+    assert result.get('requested_entries') in (None, list(range(1, result['playlist_count'] + 1)))
+
+responses.append({**append([]), 'responseContext': {'mainAppWebResponseContext': {'loggedOut': True}}})
+try:
+    list(extractor()._entries(tab, 'test', {}, None, None))
+except ExtractorError as error:
+    assert 'provider rejected account authentication' in str(error)
+else:
+    raise AssertionError('A signed-out terminal continuation was accepted')
+
 for bad in [None, append([{'unknownRenderer': {}}]), append([continuation('next')])]:
     responses.append(bad)
     try:

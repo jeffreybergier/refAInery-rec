@@ -8,7 +8,7 @@ from functools import wraps
 from yt_dlp import YoutubeDL
 from yt_dlp.extractor.youtube import YoutubeTabIE
 from yt_dlp.networking.exceptions import HTTPError
-from yt_dlp.utils import ExtractorError
+from yt_dlp.utils import ExtractorError, traverse_obj
 
 
 @wraps(YoutubeDL.urlopen)
@@ -48,6 +48,12 @@ CURSORS = {'continuationItemRenderer', 'continuationItemViewModel'}
 
 def unconfirmed():
     return ExtractorError('REC: unconfirmed playlist continuation', expected=True)
+
+
+def require_account(data, config=None):
+    if (traverse_obj(data, ('responseContext', 'mainAppWebResponseContext', 'loggedOut')) is True
+            or traverse_obj(config, 'LOGGED_IN') is False):
+        raise ExtractorError('REC: provider rejected account authentication', expected=True)
 
 
 class RecTabIE(YoutubeTabIE, plugin_name='rec-observer'):
@@ -108,9 +114,7 @@ class RecTabIE(YoutubeTabIE, plugin_name='rec-observer'):
 
     def _extract_data(self, *args, **kwargs):
         data, config = super()._extract_data(*args, **kwargs)
-        context = (data or {}).get('responseContext', {}).get('mainAppWebResponseContext', {})
-        if context.get('loggedOut') is True or (config or {}).get('LOGGED_IN') is False:
-            raise ExtractorError('REC: provider rejected account authentication', expected=True)
+        require_account(data, config)
         return data, config
 
     def _extract_response(self, item_id, query, *args, **kwargs):
@@ -121,6 +125,7 @@ class RecTabIE(YoutubeTabIE, plugin_name='rec-observer'):
                 raise unconfirmed()
             self._rec_seen.add(token)
         response = super()._extract_response(item_id, query, *args, **kwargs)
+        require_account(response)
         if not token or pending is None:
             return response
         if not isinstance(response, dict):

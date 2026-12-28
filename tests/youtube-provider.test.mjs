@@ -96,8 +96,8 @@ test('discovery is read-only, confirms each list once and preserves occurrence o
   assert.deepEqual(await readdir(f.tempRoot), []);
 });
 
-// @relation(RF-SWT-MEDIA-REC-007, RF-SWT-MEDIA-REC-008, RF-SWT-MEDIA-REC-028, scope=line, role=Test)
-test('system yt-dlp iterator detects bad terminal pages and observes the real Retry-After exception', async () => {
+// @relation(RF-SWT-MEDIA-REC-003, RF-SWT-MEDIA-REC-007, RF-SWT-MEDIA-REC-008, RF-SWT-MEDIA-REC-024, RF-SWT-MEDIA-REC-028, scope=line, role=Test)
+test('system yt-dlp resolves account URLs, checks terminal pages and observes Retry-After', async () => {
   const local = path => fileURLToPath(new URL(path, import.meta.url));
   execFileSync('/usr/bin/python3', ['-IB', local('./fixtures/youtube-provider/observer.py'),
     local('../source/youtube-provider/plugins/rec/yt_dlp_plugins/extractor/rec_observer.py')], { env: { LANG: 'C.UTF-8' } });
@@ -147,6 +147,10 @@ test('local credential gates never start a process; recovery deletes only abando
   await writeFile(f.cookieFile, jar(sentinel, 1600000000), { mode: 0o600 });
   await verify('auth_expired');
   await writeFile(f.cookieFile, `${jar()}${jar().split('\n')[1].replace('youtube.com', 'example.test')}\n`);
+  await verify('auth_invalid');
+  await writeFile(f.cookieFile, jar().split('\n').slice(0, 2).join('\n') + '\n');
+  await verify('auth_invalid');
+  await writeFile(f.cookieFile, jar().replaceAll('\t/\tTRUE\t', '\t/\tFALSE\t'));
   await verify('auth_invalid');
   await writeFile(f.cookieFile, '# Netscape HTTP Cookie File\n');
   await verify('auth_invalid');
@@ -230,6 +234,33 @@ test('rejection sticks to the exact snapshot; longer throttle sticks across repl
   assert.deepEqual(await readdir(f.tempRoot), []);
 });
 
+// @relation(RF-SWT-MEDIA-REC-028, scope=line, role=Test)
+test('a very long Retry-After stays blocked with a wire-encodable deadline', async (t) => {
+  const f = await setup(t, (_exe, _args, io) => {
+    stderr(io, 'REC-RETRY-AFTER: 999999999999999999');
+    return fail;
+  });
+  await assert.rejects(f.provider().discover({}), isCode('throttled'));
+  const { block } = await f.provider().status();
+  assert.equal(block.code, 'throttled');
+  assert.equal(new Date(block.retryAt).toISOString(), '9999-12-31T23:59:59.999Z');
+  const calls = f.calls.length;
+  f.time.now += 4 * 60 * 60 * 1000;
+  await assert.rejects(f.provider().discover({}), isCode('throttled'));
+  assert.equal(f.calls.length, calls);
+});
+
+// @relation(RF-SWT-MEDIA-REC-010, RF-SWT-MEDIA-REC-024, scope=line, role=Test)
+test('item-level availability errors do not reject the entire account', async (t) => {
+  const f = await setup(t, (exe, _args, io) => {
+    if (exe !== 'yt-dlp') return ok;
+    stderr(io, 'ERROR: [youtube] This age-restricted video requires authentication.');
+    return fail;
+  });
+  await assert.rejects(f.provider().acquire({ videoKey: a, workDir: f.workDir }), isCode('unavailable'));
+  assert.deepEqual(await f.provider().status(), { block: null });
+});
+
 function makeClip(f, options = []) {
   const file = join(f.root, `clip-${options.join('').replace(/\W/g, '') || 'combined'}.mp4`);
   execFileSync('/usr/bin/ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=160x90:rate=24',
@@ -293,6 +324,23 @@ test('preselects exact eligible direct sources, stream-copies combined and split
   phase = 'none';
   await assert.rejects(acquire(), isCode('no_compatible_source'));
   assert.equal(selected.length, 3);
+});
+
+// @relation(RF-SWT-MEDIA-REC-013, RF-SWT-MEDIA-REC-016, scope=line, role=Test)
+test('decodable video and audio with mismatched timelines are not published', async (t) => {
+  let source;
+  const f = await setup(t, async (exe, args, io) => {
+    if (exe !== 'yt-dlp') return systemRun(exe, args, io);
+    if (args.includes('--load-info-json')) await copyFile(source, resolve(io.cwd, args[args.indexOf('-o') + 1]));
+    else json(io, { id: a, formats: [format('combined', 720)] });
+    return ok;
+  });
+  source = join(f.root, 'mismatched.mp4');
+  execFileSync('/usr/bin/ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=160x90:rate=24:duration=0.25',
+    '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=44100:duration=2',
+    '-c:v', 'libx264', '-profile:v', 'baseline', '-c:a', 'aac', source]);
+  await assert.rejects(f.provider().acquire({ videoKey: a, workDir: f.workDir }), isCode('invalid_output'));
+  assert.deepEqual(await readdir(f.workDir), []);
 });
 
 // @relation(RF-SWT-MEDIA-REC-013, RF-SWT-MEDIA-REC-016, scope=line, role=Test)

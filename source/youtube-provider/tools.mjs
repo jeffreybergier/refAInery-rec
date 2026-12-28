@@ -61,17 +61,21 @@ export function systemRun(executable, args, { cwd, env, signal, onStdout, onStde
   });
 }
 
+// @relation(RF-SW-MEDIA-REC-028, scope=range_start, role=Implementation)
 const FIFTEEN_MINUTES = 900_000;
+const LAST_WIRE_TIME = Date.UTC(9999, 11, 31, 23, 59, 59, 999);
 function retryAfter(value, now) {
   if (!value) return 0;
-  if (/^\d+$/.test(value)) return Math.min(Number.MAX_SAFE_INTEGER, now + Number(value) * 1000);
+  if (/^\d+$/.test(value)) return Math.min(LAST_WIRE_TIME, now + Number(value) * 1000);
   const deadline = Date.parse(value);
-  return Number.isFinite(deadline) ? Math.max(0, deadline) : 0;
+  return Number.isFinite(deadline) ? Math.min(LAST_WIRE_TIME, Math.max(0, deadline)) : 0;
 }
+// @relation(RF-SW-MEDIA-REC-028, scope=range_end)
 export function throttle(now, value) {
   return new ProviderError('throttled', { retryAt: retryAfter(value, now) || now + FIFTEEN_MINUTES });
 }
 
+// @relation(RF-SW-MEDIA-REC-007, RF-SW-MEDIA-REC-024, RF-SW-MEDIA-REC-028, scope=range_start, role=Implementation)
 function extractorFailure(stderr, exitCode, mode, now) {
   // Diagnostics are private and never rendered or attached as error causes.
   const reports = stderr.split(/\r?\n/).filter(line => /^(?:ERROR|WARNING): /.test(line)).join('\n');
@@ -92,17 +96,19 @@ function extractorFailure(stderr, exitCode, mode, now) {
   if (!exitCode && !(mode === 'catalog' && reports)) return null;
   if (/no space left|quota exceeded/i.test(reports)) return new ProviderError('no_space');
   if (/sign in to confirm you.re not a bot/i.test(reports)) return throttle(now);
-  if (/login required|requires (?:authentication|login|cookies)|not logged in|unable to authenticate/i.test(reports)) {
-    return new ProviderError('auth_rejected');
-  }
-  if (/private video|video unavailable|not available in your country|members.only|age.restrict/i.test(reports)) {
+  // An individual video's access restrictions say nothing about jar validity.
+  if (/private video|video unavailable|not available in your country|members.only|age.restrict|sign in to confirm your age/i.test(reports)) {
     return new ProviderError(mode === 'catalog' ? 'incomplete' : 'unavailable');
+  }
+  if (mode === 'catalog' && /login required|requires (?:authentication|login|cookies)|not logged in|unable to authenticate/i.test(reports)) {
+    return new ProviderError('auth_rejected');
   }
   if (/timed? ?out|connection|network|unable to download|HTTP Error (?:50[0-9]|408)/i.test(reports)) {
     return new ProviderError('network');
   }
   return new ProviderError(mode === 'catalog' ? 'incomplete' : 'transient');
 }
+// @relation(RF-SW-MEDIA-REC-007, RF-SW-MEDIA-REC-024, RF-SW-MEDIA-REC-028, scope=range_end)
 
 export function commands(run, cwd, now, { onBlocked = () => {} } = {}) {
   const observe = run === systemRun;
@@ -153,7 +159,7 @@ export function commands(run, cwd, now, { onBlocked = () => {} } = {}) {
     checkAbort(signal);
     if (result.exitCode !== 0 || (probeObserver && !/^REC-OBSERVER: 1$/m.test(result.stderr))) throw new ProviderError('dependency_missing');
   }
-  // @relation(RF-SW-MEDIA-REC-009, RF-SW-MEDIA-REC-012, RF-SW-MEDIA-REC-022, scope=range_start, role=Implementation)
+  // @relation(RF-SW-MEDIA-REC-009, RF-SW-MEDIA-REC-012, RF-SW-MEDIA-REC-022, RF-SW-MEDIA-REC-024, scope=range_start, role=Implementation)
   const flags = [
     '--ignore-config', '--no-plugin-dirs', ...(observe ? ['--plugin-dirs', PLUGINS] : []),
     '--no-cache-dir', '--no-remote-components', '--no-js-runtimes',
@@ -180,7 +186,7 @@ export function commands(run, cwd, now, { onBlocked = () => {} } = {}) {
     if (observe && mode === 'catalog' && !/^REC-CATALOG-COMPLETE: 1$/m.test(reply.stderr)) throw new ProviderError('pagination');
     return reply.stdout;
   }
-  // @relation(RF-SW-MEDIA-REC-009, RF-SW-MEDIA-REC-012, RF-SW-MEDIA-REC-022, scope=range_end)
+  // @relation(RF-SW-MEDIA-REC-009, RF-SW-MEDIA-REC-012, RF-SW-MEDIA-REC-022, RF-SW-MEDIA-REC-024, scope=range_end)
   async function av(executable, args, { signal, failure, timeout } = {}) {
     let result;
     try { result = await invoke(executable, args, { signal, timeout }); }

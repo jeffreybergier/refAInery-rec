@@ -5,6 +5,8 @@ import { basename, dirname, join } from 'node:path';
 import { ProviderError } from './tools.mjs';
 
 const LIMIT = 256 * 1024;
+const SIGNING_COOKIE = /^(?:SAPISID|__Secure-[13]PAPISID)$/;
+const ACCOUNT_COOKIE = /^(?:SAPISID|__Secure-[13]PAPISID|SID|__Secure-[13]PSID|LOGIN_INFO)$/;
 const OPERATION = /^yt-op-[A-Za-z0-9]{6}$/;
 const OWNED_PRIVATE = (stat) => stat.uid === process.getuid() && (stat.mode & 0o7077) === 0;
 
@@ -22,7 +24,7 @@ function validateJar(bytes, now) {
   const lines = bytes.toString('latin1').split(/\r?\n/);
   if (!/^# (?:Netscape HTTP|HTTP) Cookie File\s*$/.test(lines.shift())) throw new ProviderError('auth_invalid');
   const values = new Set();
-  let auth = false, current = false;
+  const account = new Map();
   for (let line of lines) {
     if (line.startsWith('#HttpOnly_')) line = line.slice(10);
     else if (!line || line.startsWith('#')) continue;
@@ -33,14 +35,16 @@ function validateJar(bytes, now) {
         || !/^[!#$%&'*+.^_`|~\w-]+$/.test(name) || !/^[\x20-\x7e]*$/.test(value)) {
       throw new ProviderError('auth_invalid');
     }
-    if (value.length >= 8) values.add(value);
-    if (value && path === '/' && /^(?:SAPISID|__Secure-[13]PAPISID|SID|__Secure-[13]PSID|LOGIN_INFO)$/.test(name)) {
-      auth = true;
-      if (+expiry === 0 || +expiry > now / 1000) current = true;
+    if (value && (value.length >= 8 || ACCOUNT_COOKIE.test(name))) values.add(value);
+    // Match yt-dlp's authentication prerequisites on https://www.youtube.com/.
+    if (value && secure === 'TRUE' && path === '/' && /^(?:\.youtube\.com|\.?www\.youtube\.com)$/i.test(domain)
+        && (name === 'LOGIN_INFO' || SIGNING_COOKIE.test(name))) {
+      const key = name === 'LOGIN_INFO' ? 'login' : 'signing';
+      account.set(key, account.get(key) || +expiry === 0 || +expiry > now / 1000);
     }
   }
-  if (!auth) throw new ProviderError('auth_invalid');
-  if (!current) throw new ProviderError('auth_expired');
+  if (account.size !== 2) throw new ProviderError('auth_invalid');
+  if (!account.get('login') || !account.get('signing')) throw new ProviderError('auth_expired');
   return values;
 }
 
