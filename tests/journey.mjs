@@ -75,7 +75,7 @@ try {
       await new Promise(resolve=>process.once('SIGUSR1',resolve));
     } else {
       const response=await fetch(remote+'/api/rec/read',{method:'POST',headers:{Authorization:'Bearer '+pat,
-        Origin:remote,'Content-Type':'application/json','X-Refainery-Request':'rec-read'},body:JSON.stringify({id,read:true,operationId:randomUUID()})});
+        Origin:remote,'Content-Type':'application/json','X-RefAInery-Request':'rec-read'},body:JSON.stringify({id,read:true,operationId:randomUUID()})});
       assert.equal(response.status,200);
     }
     await wait(true); await d.wait(s=>s.controls.some(c=>c.text==='Mark unread'),'remote read');

@@ -11,7 +11,7 @@ test('independent local and protected readers: receipt, replay and incremental c
   const call=async(origin,path,body,status=200)=>{
     const headers={Origin:origin};
     if (origin===remote) headers.Authorization='Bearer '+pat;
-    if (body) Object.assign(headers,{'Content-Type':'application/json','X-Refainery-Request':'rec-read'});
+    if (body) Object.assign(headers,{'Content-Type':'application/json','X-RefAInery-Request':'rec-read'});
     const r=await fetch(`${origin}/api/rec/${path}`,{headers,method:body?'POST':'GET',body:JSON.stringify(body)});
     assert.equal(r.status,status);
     if (status===200) return r.json();
