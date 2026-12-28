@@ -66,7 +66,7 @@ export function createViewingHistory({ db, atomic, now, project }, { videoInfo }
     if (selectGeneration.get().generation !== provided) throw stale();
   }
 
-  // @relation(RF-SW-MEDIA-REC-026, scope=range_start, role=Implementation)
+  // @relation(RF-SW-MEDIA-REC-026, RF-SW-MEDIA-REC-027, scope=range_start, role=Implementation)
   function state(videoId) {
     const { durationMs } = infoFor(videoId);
     const viewing = viewingValue(videoId, selectState.get(videoId));
@@ -94,9 +94,9 @@ export function createViewingHistory({ db, atomic, now, project }, { videoInfo }
     const row = selectState.get(videoId);
     const session = selectSession.get(playId);
     if ((row?.version ?? 0) !== baseVersion) throw stale();
-    // A forget or clear invalidates previously issued play IDs, not just old requests.
+    // The epoch rejects pre-clear requests; it does not stop an active play.
     if (event === 'start' ? session :
-      (!session || row?.playId !== playId || session.videoId !== videoId || session.generation !== generation || session.completed)) {
+      (!session || row?.playId !== playId || session.videoId !== videoId || session.completed)) {
       throw stale();
     }
 
@@ -117,7 +117,7 @@ export function createViewingHistory({ db, atomic, now, project }, { videoInfo }
     project('viewing', videoId, viewing);
     return { viewing, generation };
   }
-  // @relation(RF-SW-MEDIA-REC-026, scope=range_end)
+  // @relation(RF-SW-MEDIA-REC-026, RF-SW-MEDIA-REC-027, scope=range_end)
 
   // @relation(RF-SW-MEDIA-REC-027, scope=range_start, role=Implementation)
   function recordEvent(event, videoId, playId, generation) {
