@@ -1,14 +1,34 @@
 import WebSocket from 'ws';
+import { isMediaMethod } from './media-dispatch.mjs';
+
+// The envelope has already parsed as JSON. Scan only string/object tokens,
+// ignoring punctuation inside strings, to catch duplicate decoded keys.
+function duplicateKey(json) {
+  const objects=[];
+  for (const match of json.matchAll(/"(?:[^"\\]|\\[\s\S])*"(\s*:)?|[{}]/gu)) {
+    if (match[0]==='{') objects.push(new Set());
+    else if (match[0]==='}') objects.pop();
+    else if (match[1]) {
+      const key=JSON.parse(match[0].slice(0,-match[1].length));
+      const current=objects.at(-1);
+      if (current.has(key)) return true;
+      current.add(key);
+    }
+  }
+  return false;
+}
 
 // @relation(RF-SW-REC-001, scope=range_start, role=Implementation)
 export function connect(port, key, dispatch, signal) {
+  if (signal?.aborted) return Promise.resolve();
   return new Promise(resolve => {
     const ws = new WebSocket(`ws://127.0.0.1:${port}/modules/rec`, 'refainery.module.v2', {
       headers: { Authorization: `Bearer ${key}` }, handshakeTimeout: 3000,
       perMessageDeflate: false, maxPayload: 16384,
     });
-    let registered = false, busy = 0;
-    const stop = () => ws.terminate();
+    let registered = false, busy = 0, closed=false;
+    const delivery=new AbortController();
+    const stop = () => { delivery.abort(); ws.terminate(); };
     const deadline = setTimeout(stop, 6000);
     const send = message => {
       if (ws.readyState !== WebSocket.OPEN) return;
@@ -20,7 +40,8 @@ export function connect(port, key, dispatch, signal) {
     ws.on('close', () => {
       clearTimeout(deadline);
       signal?.removeEventListener('abort', stop);
-      resolve();
+      delivery.abort(); closed=true;
+      if (!busy) resolve();
     });
     signal?.addEventListener('abort', stop, { once: true });
     ws.on('message', async (data, binary) => {
@@ -35,11 +56,16 @@ export function connect(port, key, dispatch, signal) {
         return;
       }
       const fail = status => send({ id, error: { code: -32000, message: 'REC request failed', data: { status } } });
-      if (busy >= 8) return fail(503);
+      const isMedia=isMediaMethod(method);
+      if (isMedia && duplicateKey(data.toString())) return send({id,result:{error:'invalid_request'}});
+      if (busy >= 8) return isMedia ? send({id,result:{error:'rec_unavailable'}}) : fail(503);
+      if (delivery.signal.aborted) return;
       busy++;
-      try { send({ id, result: await dispatch(method, params ?? {}) }); }
-      catch (error) { fail(error.status ?? 503); }
-      finally { busy--; }
+      try {
+        const result=await dispatch(method,isMedia ? params : (params ?? {}),delivery.signal);
+        if (!delivery.signal.aborted) send({id,result});
+      } catch (error) { if (!delivery.signal.aborted) fail(error.status ?? 503); }
+      finally { if (!--busy && closed) resolve(); }
     });
   });
 }

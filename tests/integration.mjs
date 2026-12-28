@@ -39,3 +39,29 @@ test('independent local and protected readers: receipt, replay and incremental c
   assert.equal((await call(local,'item?id='+id)).read,false);
   assert.deepEqual((await call(local,'sync?cursor='+catchup.cursor)).rows,[]);
 });
+
+// @relation(RF-SWT-MEDIA-REC-010, RF-SWT-MEDIA-REC-019, scope=line, role=Test)
+test('NOC serves the retained REC catalog and exact file range without provider credentials',{timeout:15000},async t=>{
+  const app=await assembled(undefined,{mediaFixture:true}); t.after(app.close);
+  const {local,remote,pat}=app;
+  const get=(path,headers)=>fetch(`${remote}/api/rec/${path}`,{headers:{Authorization:`Bearer ${pat}`,...headers}});
+  const response=await get('catalog');
+  assert.equal(response.status,200);
+  const {rows}=await response.json();
+  const {file}=rows.find(row=>row.type==='video');
+  assert.equal(rows[0].completeBytes,4);
+  const path=`file?id=${file.id}&revision=${file.revision}`;
+  const range=await get(path,{Range:'bytes=1-2'});
+  assert.equal(range.status,206);
+  assert.equal(range.headers.get('Content-Range'),'bytes 1-2/4');
+  assert.equal(await range.text(),'bc');
+  const beyond=await get(path,{Range:'bytes=4-4'});
+  assert.equal(beyond.status,416);
+  assert.equal(beyond.headers.get('Content-Range'),'bytes */4');
+  const control=await fetch(`${local}/api/rec/control`,{method:'POST',headers:{Origin:local,
+    'Content-Type':'application/json','x-refainery-request':'rec-control'},body:JSON.stringify({
+    operationId:randomUUID(),action:'remove',id:file.id,revision:file.revision,
+  })});
+  assert.equal(control.status,200);
+  assert.equal((await get(path,{Range:'bytes=0-0'})).status,404);
+});

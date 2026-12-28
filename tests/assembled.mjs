@@ -11,10 +11,11 @@ import { listenForWebListeners } from '../../refAInery-noc/source/web.js';
 import { createPatStore } from '../../refAInery-noc/source/pats.js';
 import { syntheticHub } from '../../refAInery-helm/scripts/synthetic-hub.mjs';
 import { Library } from '../source/library.mjs';
+import { createMediaLibrary, migrate } from '../source/media-library.mjs';
 import { subscriptions, feed } from '../source/feeds.mjs';
 const root=resolve(import.meta.dirname,'..');
 const credential=()=>randomBytes(32).toString('hex');
-export async function assembled(tlsDir) {
+export async function assembled(tlsDir,{mediaFixture=false}={}) {
   const dir=await mkdtemp(join(tmpdir(),'rec-assembled-'));
   const cfg=join(dir,'config','rec'), state=join(dir,'state','rec');
   // Keep OPML order different from the flat, case-insensitive feed order.
@@ -31,9 +32,24 @@ export async function assembled(tlsDir) {
   await Promise.all([cfg,state].map(d=>mkdir(d,{recursive:true,mode:0o700})));
   await writeFile(join(cfg,'module.key'),key,{mode:0o600});
   await writeFile(join(cfg,'subscriptions.opml'),xml,{mode:0o600});
-  const db=new Library(join(state,'library.sqlite'));
-  db.configure(xml); db.receive(source,items,{},Date.now());
-  db.db.exec('UPDATE sources SET due=8000000000000000'); db.close();
+  const database=join(state,'library.sqlite');
+  await writeFile(database,'',{mode:0o600,flag:'wx'});
+  const db=new Library(database);
+  try {
+    db.configure(xml); db.receive(source,items,{},Date.now());
+    db.db.exec('UPDATE sources SET due=8000000000000000');
+    if (mediaFixture) {
+      const videoId='a'.repeat(64), completedRoot=join(state,'media','completed'), workRoot=join(state,'media','work');
+      const job=join(workRoot,'b'.repeat(64)), file=join(job,'result.mp4');
+      await Promise.all([completedRoot,job].map(d=>mkdir(d,{recursive:true,mode:0o700})));
+      await writeFile(file,'abcd',{mode:0o600}); // Wire fixture, not a playback fixture.
+      const ctx=db.mediaContext(); db.migrateMedia('library',migrate);
+      const library=createMediaLibrary(ctx,{completedRoot,workRoot});
+      ctx.atomic(()=>ctx.project('video',videoId,{id:videoId,title:'Fixture',channel:null,durationMs:1,
+        artworkId:null,publishedAt:null,availability:'private'}));
+      await library.publish({videoId,file,durationMs:1,commitJob(){}});
+    }
+  } finally { db.close(); }
   const hub=await listenForFloor({port:0,key:credential(),modules:{rec:key}});
   const child=spawn(process.execPath,['source/main.mjs'],{cwd:root,env:{
     REFAINERY_CONFIG_DIR:relative(root,join(dir,'config')),
@@ -52,7 +68,8 @@ export async function assembled(tlsDir) {
     }
     peers=await syntheticHub({noc:resolve(root,'../refAInery-noc'),directory:dir,browser:true});
     const tls=tlsDir ? {key:await readFile(join(tlsDir,'key.pem')),cert:await readFile(join(tlsDir,'cert.pem'))} : undefined;
-    app=await listenForWebListeners({pats,port:0,localPort:0,tls,hub:{...peers.hub,callModule:(role,...args)=>
+    app=await listenForWebListeners({pats,port:0,localPort:0,tls,hub:{...peers.hub,onRecDisconnect:hub.onRecDisconnect,
+      callModule:(role,...args)=>
       role==='rec' ? hub.callModule(role,...args) : peers.hub.callModule(role,...args)}});
     const local=`http://127.0.0.1:${app.local.port}`,remote=`${tls?'https':'http'}://127.0.0.1:${app.web.port}`;
     if (tlsDir) await writeFile(join(tlsDir,'noc.profile'),`${remote}\n${pat}\n`,{mode:0o600,flag:'wx'});

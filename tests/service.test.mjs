@@ -47,6 +47,17 @@ test('isolated process: setup, configuration reload and no private listener',{ti
   send({id:(await receive()).id,result:{registered:true}});
   const config=async()=>{send({method:'rec.sync',id:'x'});return (await receive()).result.rows[0].status;};
   assert.equal(await config(),'setup');
+  // No cookie or extractor setup is needed to register or serve the catalog.
+  send({method:'rec.catalog',id:'catalog',params:{cursor:null}});
+  assert.equal((await receive()).result.rows[0].kind,'sync');
+  ws.send('{"jsonrpc":"2.0","id":"duplicate","method":"rec.catalog","params":{"cursor":null,"\\u0063ursor":null}}');
+  assert.deepEqual((await receive()).result,{error:'invalid_request'});
+  const competing=spawnSync(process.execPath,['../source/main.mjs'],{cwd:import.meta.dirname,env:{
+    REFAINERY_CONFIG_DIR:relative(checkout,join(root,'cfg')),
+    REFAINERY_STATE_DIR:relative(checkout,join(root,'state')),
+    REFAINERY_NOC_MODULE_PORT:String(hub.address().port)
+  },timeout:3000});
+  assert.equal(competing.status,1);
   const db=new DatabaseSync(join(root,'state','rec','library.sqlite'),{readOnly:true});
   t.after(()=>db.close());
   const interval=()=>db.prepare('SELECT minutes FROM schedule').get().minutes;

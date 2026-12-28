@@ -16,6 +16,38 @@ function folders(paths) {
   return [...rows.values()];
 }
 
+// The stable numeric order doubles as the catalog's keyset sort order. The
+// unlisted kinds are joined into visible rows at the snapshot high-water mark.
+export const mediaKinds=Object.freeze({
+  'youtube-sync':0, job:1, history:2, playlist:3, video:4, entry:5,
+  representation:6, viewing:7, 'history-generation':8,
+});
+const mediaFields={
+  'youtube-sync':'state retryPending lastAttemptAt lastSuccessAt lastFailure nextEligibleAt',
+  job:'id videoId representationId state transferredBytes totalBytes etaMs failure updatedAt',
+  history:'id videoId startedAt completedAt',
+  playlist:'id kind title artworkId entryCount',
+  video:'id title channel durationMs artworkId publishedAt availability',
+  entry:'id playlistId ordinal videoId title availability',
+  representation:'id videoId profile revision mime bytes durationMs completedAt',
+  viewing:'videoId version viewed completed bookmarkMs',
+  'history-generation':'generation',
+};
+function mediaRecord(kind,value) {
+  if (value===null) return null;
+  return Object.fromEntries(mediaFields[kind].split(' ').map(field=>{
+    let v=value[field];
+    if ((field==='failure' || field==='lastFailure') && v!==null) v={code:v.code,retryAt:v.retryAt};
+    if (typeof v==='string' && (field==='title' || field==='channel')) {
+      const bytes=Buffer.from(v.replace(/[\u0000-\u001f\u007f]/gu,' '));
+      let end=Math.min(bytes.length,1024);
+      while ((bytes[end]&0xc0)===0x80) end--;
+      v=bytes.subarray(0,end).toString('utf8');
+    }
+    return [field,v];
+  }));
+}
+
 export class Library {
   constructor(file) {
     this.db = new DatabaseSync(file);
@@ -41,9 +73,73 @@ export class Library {
   close() { this.db.close(); }
   atomic(fn) {
     this.db.exec('BEGIN IMMEDIATE');
-    try { const result=fn(); this.db.exec('COMMIT'); return result; }
+    const durations=this.mediaDurations=new Set();
+    let result;
+    try { result=fn(); this.db.exec('COMMIT'); }
     catch (e) { this.db.exec('ROLLBACK'); throw e; }
+    finally { this.mediaDurations=null; }
+    if (this.mediaDurationObserver && durations.size) this.mediaDurationObserver(durations);
+    return result;
   }
+  // @relation(RF-SW-MEDIA-REC-007, RF-SW-MEDIA-REC-026, scope=range_start, role=Implementation)
+  mediaContext(now=Date.now) {
+    const {db}=this;
+    db.exec(`CREATE TABLE IF NOT EXISTS media_schema(owner TEXT PRIMARY KEY,version INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS media_changes(seq INTEGER PRIMARY KEY,kind INTEGER NOT NULL,id TEXT NOT NULL,
+        group_id TEXT NOT NULL,ordinal INTEGER NOT NULL,data TEXT);
+      CREATE INDEX IF NOT EXISTS media_versions ON media_changes(kind,id,seq DESC);
+      CREATE INDEX IF NOT EXISTS media_order ON media_changes(kind,group_id,ordinal,id,seq);
+      CREATE TABLE IF NOT EXISTS media_current(kind INTEGER,id TEXT,seq INTEGER,PRIMARY KEY(kind,id));
+      CREATE TABLE IF NOT EXISTS media_receipts(op TEXT PRIMARY KEY,payload TEXT NOT NULL,result TEXT NOT NULL);`);
+    const current=db.prepare('SELECT data FROM media_current JOIN media_changes USING(seq) WHERE media_current.kind=? AND media_current.id=?');
+    const insert=db.prepare('INSERT INTO media_changes(kind,id,group_id,ordinal,data) VALUES(?,?,?,?,?)');
+    const point=db.prepare('INSERT OR REPLACE INTO media_current VALUES(?,?,?)');
+    const project=(kind,id,value)=>{
+      demand(this.mediaDurations && Object.hasOwn(mediaKinds,kind));
+      const tag=mediaKinds[kind];
+      const before=current.get(tag,id)?.data ?? null;
+      const row=mediaRecord(kind,value), data=row===null ? null : JSON.stringify(row);
+      if (before===data) return;
+      const previous=before===null ? null : JSON.parse(before);
+      const order=row ?? previous;
+      const group=kind==='entry' ? order.playlistId : kind==='representation' ? order.videoId : id;
+      const {lastInsertRowid}=insert.run(tag,id,group,order.ordinal ?? 0,data);
+      point.run(tag,id,lastInsertRowid);
+      if (kind==='representation' || (kind==='video' && row?.durationMs!==previous?.durationMs)) {
+        this.mediaDurations.add(kind==='video' ? id : order.videoId);
+      }
+    };
+    return {db,atomic:fn=>this.atomic(fn),now,project};
+  }
+  migrateMedia(owner,migrate) {
+    this.atomic(()=>{
+      const version=this.db.prepare('SELECT version FROM media_schema WHERE owner=?').get(owner)?.version ?? 0;
+      migrate(this.db,version);
+      this.db.prepare('INSERT OR REPLACE INTO media_schema VALUES(?,1)').run(owner);
+    });
+  }
+  observeMediaDurations(reconcile) {
+    const pending=new Set();
+    const flush=()=>{
+      for (const id of pending) {
+        try { reconcile(id); pending.delete(id); }
+        catch { console.error('REC: media duration reconciliation failed.'); }
+      }
+    };
+    this.mediaDurationObserver=ids=>{
+      for (const id of ids) pending.add(id);
+      flush();
+    };
+    const query=this.db.prepare(`SELECT id FROM media_current WHERE kind=? AND id>? ORDER BY id LIMIT 64`);
+    let after='', batch;
+    do {
+      batch=query.all(mediaKinds.viewing,after).map(row=>row.id);
+      this.mediaDurationObserver(batch);
+      after=batch.at(-1);
+    } while (batch.length===64);
+    return {flush,ready:()=>pending.size===0};
+  }
+  // @relation(RF-SW-MEDIA-REC-007, RF-SW-MEDIA-REC-026, scope=range_end)
   get(id) {
     const row=this.db.prepare('SELECT data FROM current JOIN changes USING(seq) WHERE current.id=?').get(id);
     return row && JSON.parse(row.data);

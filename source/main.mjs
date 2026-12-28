@@ -1,19 +1,26 @@
 import { constants } from 'node:fs';
-import { lstat, mkdir, open } from 'node:fs/promises';
+import { lstat, mkdir, open, opendir, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { checkoutPath } from './paths.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { connect } from './peer.mjs';
 import { collect, media } from './collector.mjs';
 import { Library, demand } from './library.mjs';
+import { createMediaDispatch, isMediaMethod } from './media-dispatch.mjs';
+import { createMediaLibrary, migrate as migrateLibrary } from './media-library.mjs';
+import { createYouTubeProvider, migrate as migrateProvider } from './youtube-provider.mjs';
+import { createYouTubeCatalog, migrate as migrateCatalog } from './youtube-catalog.mjs';
+import { createMediaAcquisition, migrate as migrateAcquisition } from './media-acquisition.mjs';
+import { createViewingHistory, migrate as migrateViewing } from './viewing-history.mjs';
 
 // @relation(RF-SW-REC-001, scope=range_start, role=Implementation)
 const env=process.env;
 const port=Number(env.REFAINERY_NOC_MODULE_PORT || 8001);
 const stop=new AbortController();
+const signal=stop.signal;
 process.umask(0o077);
-for (const event of ['SIGINT','SIGTERM']) process.once(event,()=>stop.abort());
-const sleep=ms=>delay(ms,undefined,{signal:stop.signal}).catch(()=>{});
+for (const event of ['SIGINT','SIGTERM']) process.on(event,()=>stop.abort());
 async function file(config,name,secret=false) {
   const f=await open(join(config,name),constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
   try {
@@ -22,23 +29,94 @@ async function file(config,name,secret=false) {
     return new TextDecoder('utf8',{fatal:true}).decode(await f.readFile());
   } finally { await f.close(); }
 }
+async function privateDir(dir,create=false) {
+  if (create) await mkdir(dir,{recursive:true,mode:0o700});
+  const s=await lstat(dir);
+  demand(s.isDirectory() && s.uid===process.getuid() && !(s.mode & 0o077));
+  return s;
+}
+async function privateDbPath(path) {
+  try {
+    const s=await lstat(path);
+    demand(s.isFile() && s.uid===process.getuid() && !(s.mode & 0o077));
+  } catch (e) { if (e.code!=='ENOENT') throw e; }
+}
+function lane(name,idleMs,step) {
+  let pending=false, waiter;
+  return {
+    wake() { pending=true; waiter?.abort(); },
+    async run() {
+      while (!signal.aborted) {
+        pending=false;
+        try { await step(); }
+        catch { if (!signal.aborted) console.error(`REC: ${name} step failed.`); }
+        if (!pending && !signal.aborted) {
+          waiter=new AbortController();
+          await delay(idleMs,undefined,{signal:AbortSignal.any([signal,waiter.signal])}).catch(()=>{});
+          waiter=undefined;
+        }
+      }
+    },
+  };
+}
+
+// @relation(RF-SW-MEDIA-REC-004, RF-SW-MEDIA-REC-010, scope=range_start, role=Implementation)
+async function setupMedia(db,config,state) {
+  const roots=join(state,'media');
+  await privateDir(roots,true);
+  const completedRoot=join(roots,'completed'), workRoot=join(roots,'work'), artworkRoot=join(roots,'artwork');
+  const tempRoot=join(state,'provider-tmp');
+  const [completed,work]=await Promise.all([completedRoot,workRoot,artworkRoot,tempRoot].map(dir=>privateDir(dir,true)));
+  demand(completed.dev===work.dev);
+  const ctx=db.mediaContext();
+  for (const [owner,migrate] of Object.entries({library:migrateLibrary,provider:migrateProvider,catalog:migrateCatalog,
+    acquisition:migrateAcquisition,viewing:migrateViewing})) db.migrateMedia(owner,migrate);
+  const provider=createYouTubeProvider(ctx,{cookieFile:join(config,'youtube.cookies.txt'),tempRoot});
+  const library=createMediaLibrary(ctx,{completedRoot,workRoot});
+  const catalog=createYouTubeCatalog(ctx,{provider});
+  const acquisition=createMediaAcquisition(ctx,{provider,catalog,library,workRoot});
+  const viewing=createViewingHistory(ctx,{videoInfo:id=>library.find(id) ?? catalog.video(id)});
+  await provider.recover();
+  await library.recover();
+  catalog.recover();
+  await acquisition.recover();
+  for await (const entry of await opendir(artworkRoot)) {
+    if (/^\.pending-[a-f0-9]{32}$/.test(entry.name) && !entry.isDirectory())
+      await unlink(join(artworkRoot,entry.name));
+  }
+  const durations=db.observeMediaDurations(viewing.reconcileDuration);
+  const discovery=lane('YouTube catalog',1000,()=>{ durations.flush(); return catalog.step({signal}); });
+  const jobs=lane('media acquisition',1000,()=>acquisition.step({signal}));
+  const dispatch=createMediaDispatch({ctx,provider,catalog,acquisition,library,viewing,artworkRoot,snapshotReady:durations.ready,
+    onCommand(action,outcome) {
+      if (outcome==='unchanged') return;
+      if (action==='refresh') discovery.wake();
+      if (['download','playlist','pause','resume','cancel','retry'].includes(action)) jobs.wake();
+    },
+  });
+  return {discovery,jobs,dispatch};
+}
+// @relation(RF-SW-MEDIA-REC-004, RF-SW-MEDIA-REC-010, scope=range_end)
+
 async function run() {
   demand(Number.isInteger(port) && port>0 && port<65536);
   const config=join(checkoutPath(env.REFAINERY_CONFIG_DIR),'rec');
   const state=join(checkoutPath(env.REFAINERY_STATE_DIR),'rec');
-  await mkdir(state,{recursive:true,mode:0o700});
-  for (const dir of [config,state]) {
-    const s=await lstat(dir);
-    demand(s.isDirectory() && s.uid===process.getuid() && !(s.mode & 0o077));
-  }
+  await privateDir(config);
+  await privateDir(state,true);
   const key=(await file(config,'module.key',true)).trim();
   demand(/^[0-9a-f]{64}$/.test(key));
-  const db=new Library(join(state,'library.sqlite'));
-  let previous=null, previousSettings, loading=false;
-  async function reload() {
-    if (loading) return;
-    loading=true;
-    try {
+  const lockPath=join(state,'service-lock.sqlite'), dbPath=join(state,'library.sqlite');
+  await privateDbPath(lockPath);
+  const lock=new DatabaseSync(lockPath);
+  let db, hup, reloading;
+  try {
+    lock.exec('PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE');
+    await Promise.all([dbPath,`${dbPath}-wal`,`${dbPath}-shm`].map(privateDbPath));
+    db=new Library(dbPath);
+    const runtime=await setupMedia(db,config,state);
+    let previous=null, previousSettings;
+    async function reloadFiles() {
       const optional=name=>file(config,name).catch(e=>e.code==='ENOENT'?undefined:'');
       const [settings,input]=await Promise.all([optional('settings.json'),optional('subscriptions.opml')]);
       if (settings!==previousSettings) {
@@ -50,38 +128,37 @@ async function run() {
         previousSettings=settings;
       }
       if (previous!==input) { db.configure(input); previous=input; }
-    } finally { loading=false; }
+    }
+    const reload=()=>reloading ??= reloadFiles().finally(()=>{reloading=undefined;});
+    await reload();
+    const rss=lane('RSS collection',5000,async()=>{ await reload(); if (!signal.aborted) await collect(db); });
+    hup=()=>{
+      if (!signal.aborted) void reload().catch(()=>console.error('REC: RSS reload failed.'));
+    };
+    process.on('SIGHUP',hup);
+    function dispatch(method,p,deliverySignal) {
+      switch (method) {
+        case 'rec.sync': return db.sync(p.cursor);
+        case 'rec.bodies': return db.bodies(p.refs);
+        case 'rec.item': return db.item(p.id);
+        case 'rec.media': return media(db,p);
+        case 'rec.read': return db.read(p);
+        case 'rec.receipt': return db.receipt(p.operationId);
+        default: if (isMediaMethod(method)) return runtime.dispatch(method,p,deliverySignal);
+      }
+      demand(false,404);
+    }
+    const peer=lane('peer connection',1000,()=>connect(port,key,dispatch,signal));
+    await Promise.all([peer.run(),rss.run(),runtime.discovery.run(),runtime.jobs.run()]);
+  } finally {
+    if (hup) process.off('SIGHUP',hup);
+    await reloading?.catch(()=>{});
+    try { db?.close(); } finally { lock.close(); }
   }
-  await reload();
-  process.on('SIGHUP',()=>void reload());
-  function dispatch(method,p) {
-    switch (method) {
-      case 'rec.sync': return db.sync(p.cursor);
-      case 'rec.bodies': return db.bodies(p.refs);
-      case 'rec.item': return db.item(p.id);
-      case 'rec.media': return media(db,p);
-      case 'rec.read': return db.read(p);
-      case 'rec.receipt': return db.receipt(p.operationId);
-      default: demand(false,404);
-    }
-  }
-  await Promise.all([(async()=>{
-    while (!stop.signal.aborted) {
-      await connect(port,key,dispatch,stop.signal);
-      await sleep(1000);
-    }
-  })(),(async()=>{
-    while (!stop.signal.aborted) {
-      await reload();
-      await collect(db);
-      await sleep(5000);
-    }
-  })()]);
-  db.close();
 }
 // @relation(RF-SW-REC-001, scope=range_end)
 try { await run(); } catch {
   stop.abort();
-  console.error('REC unavailable: check checkout-relative config and state directories and private key.');
+  console.error('REC unavailable: check private config, state and whether REC is already running.');
   process.exitCode=1;
 }

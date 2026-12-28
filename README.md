@@ -41,6 +41,12 @@ In V1 the publisher must supply UTF-8 RSS/Atom; there is no website extraction. 
 
 The server retains text versions and receipts; monitor disk space and back up SQLite consistently. HELM hydrates the newest 256 texts in batches of up to eight, and fetches older articles on demand. Its 128 MiB text budget excludes a pinned selection. Visible image references go through REC; only bounded JPEG/PNG responses are returned. Text remains available without the image. A bulk mark-read uses the displayed revision and may be rejected if the library changed; check the updated list and retry rather than silently marking new arrivals.
 
+## YouTube media integration
+
+The REC media wire is defined in the sibling [V1 wire contract](../refAInery-spec/requirements/media-wire.md). RSS cursors and receipts are unchanged. REC uses the same SQLite database, but catalog snapshots and media command receipts are separate. Completed files, incomplete work and artwork live under `rec/media/` in the private state root; `completed` and `work` must be on the same filesystem. The service holds an exclusive state lock and opens media reads only through its existing NOC connection.
+
+The provider checks `rec/youtube.cookies.txt` under the private configuration root, outside media storage. Missing credentials do not prevent RSS, catalog browsing or retrieval of existing completed files. Do not provision real credentials until the cookie path is unconditionally excluded from chezmoi on every host. Test with synthetic fixtures and disposable roots. The integration branch needs the provider, catalog, acquisition and viewing worker modules in the test assembly; do not point a launcher or service at a test assembly.
+
 ## Development contract
 
 - Same server conventions as NOC/MESS: Node.js ES modules, SQLite, `source/` for production and `tests/` for isolated `node:test` fixtures. Use a separate temporary config, state and transport for tests; never fetch live user subscriptions in a test.
