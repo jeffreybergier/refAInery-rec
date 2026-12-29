@@ -15,7 +15,7 @@ import { createMediaLibrary, migrate } from '../source/media-library.mjs';
 import { subscriptions, feed } from '../source/feeds.mjs';
 const root=resolve(import.meta.dirname,'..');
 const credential=()=>randomBytes(32).toString('hex');
-export async function assembled(tlsDir,{mediaFixture=false}={}) {
+export async function assembled(tlsDir,{mediaFixture=false,podcastFixture=false}={}) {
   const dir=await mkdtemp(join(tmpdir(),'rec-assembled-'));
   const cfg=join(dir,'config','rec'), state=join(dir,'state','rec');
   // Keep OPML order different from the flat, case-insensitive feed order.
@@ -24,7 +24,8 @@ export async function assembled(tlsDir,{mediaFixture=false}={}) {
     <outline text="evening wire" xmlUrl="https://news.invalid/empty"/>
   </body></opml>`;
   const [source]=subscriptions(xml);
-  const items=feed(`<rss><channel><item><guid>1</guid><title>Morning in Kyoto</title><link>https://news.invalid/story</link>
+  const enclosure=podcastFixture ? '<enclosure url="https://news.invalid/episode.mp3" type="audio/x-mp3" length="1234"/>' : '';
+  const items=feed(`<rss><channel><item><guid>1</guid><title>Morning in Kyoto</title><link>https://news.invalid/story</link>${enclosure}
     <pubDate>2026-12-26T08:00:00Z</pubDate><content:encoded><![CDATA[<h2>First light</h2><p>京都の朝</p><p>Read <b>offline</b> on both devices.</p><blockquote>Shared reading state.</blockquote><ul><li>Morning walk</li><li>Breakfast</li></ul>]]></content:encoded></item>
     <item><guid>2</guid><title>Evening edition</title><pubDate>2026-12-25T11:00:00Z</pubDate><description>Short preview</description></item></channel></rss>`,source.url);
   const key=credential(),pat='rfn_'+credential();
@@ -32,11 +33,15 @@ export async function assembled(tlsDir,{mediaFixture=false}={}) {
   await Promise.all([cfg,state].map(d=>mkdir(d,{recursive:true,mode:0o700})));
   await writeFile(join(cfg,'module.key'),key,{mode:0o600});
   await writeFile(join(cfg,'subscriptions.opml'),xml,{mode:0o600});
+  if (podcastFixture) await writeFile(join(cfg,'podcasts.opml'),xml,{mode:0o600});
   const database=join(state,'library.sqlite');
   await writeFile(database,'',{mode:0o600,flag:'wx'});
   const db=new Library(database);
   try {
-    db.configure(xml); db.receive(source,items,{},Date.now());
+    db.configure(xml);
+    if (podcastFixture) db.configure(xml,'podcast');
+    else db.receive(source,[],{},Date.now()); // News fixture articles arrive after an empty baseline.
+    db.receive(source,items,{},Date.now());
     db.db.exec('UPDATE sources SET due=8000000000000000');
     if (mediaFixture) {
       const videoId='a'.repeat(64), completedRoot=join(state,'media','completed'), workRoot=join(state,'media','work');

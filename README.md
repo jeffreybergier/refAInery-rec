@@ -1,12 +1,12 @@
 # refAInery REC — feed reader
 
-REC collects public RSS and Atom items for one reader. Reading on one device updates the others, even if one was offline. REC has no client-facing port. HELM on iOS and in the browser talks only to NOC.
+REC collects public RSS and Atom items for one reader. News and Podcasts share one library and read state. Reading on one device updates the others, even if one was offline. REC has no client-facing port. HELM on iOS and in the browser talks only to NOC.
 
 See the sibling [capability map](../refAInery-spec/requirements/rec-capability-map.md) and [acceptance criteria](../refAInery-spec/requirements/rec-rss.sdoc). They extend RF-SYS-053 for news without claiming video support.
 
 ## Configuration contract
 
-The subscription source is `rec/subscriptions.opml` under `REFAINERY_CONFIG_DIR`. A missing file on first launch means no subscriptions. An intentionally empty `<body/>` stops acquisition; a missing or malformed replacement does not clear the last good configuration. Example only, not a default subscription:
+Under `REFAINERY_CONFIG_DIR`, `rec/subscriptions.opml` configures News and optional `rec/podcasts.opml` configures Podcasts. Both use the same OPML format. A never-configured collection can be absent without preventing the other from running. An intentionally empty `<body/>` removes only that collection's placements; a missing or malformed replacement does not clear its last good configuration. When a URL is present in both files it is polled once. Example only, not a default subscription:
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
@@ -22,6 +22,8 @@ The subscription source is `rec/subscriptions.opml` under `REFAINERY_CONFIG_DIR`
 
 Keep personal settings in the private, chezmoi-managed `rec/settings.json` outside this checkout. Subscription exports and module credentials stay in separate local files, excluded from both source control and chezmoi. The server keeps text and reading history in the private refAInery state directory when feeds rotate or subscriptions change. Client caches are bounded, credential-scoped and replaceable; unsent intentions are not cache entries.
 
+When a feed first joins either collection, the next successful check (including a validated `304`) initializes the known backlog as read in both views. Initialization neither records listening nor schedules backlog downloads. Later arrivals start unread, even if their publication date is older. Audio is eligible automatically only for playable unread items with an active Podcasts placement. A normal read or completion sets expiry at REC commit plus 24 hours; marking unread cancels it. Unsubscribing from Podcasts stops automatic work, even if the feed stays active in News.
+
 ## Run the module
 
 Use Node 22.19+ with `node:sqlite`. Run `npm ci` here. Set both directory variables in the private launcher (on the workstation, the chezmoi-managed user service). They must be relative to the REC checkout, regardless of where Node starts. Missing or absolute roots are rejected. Example for two sibling directories:
@@ -33,13 +35,21 @@ export REFAINERY_STATE_DIR=../private-state
 
 Under the configuration root, create `rec/` mode 0700 and a private `module.key` file containing 32 random bytes encoded as 64 lowercase hexadecimal digits. Use a distinct key; never copy another module’s key. Point `moduleKeyFiles.rec` at the same key in NOC's private routes configuration and restart NOC when idle. No inter-module route grants are needed. `npm start` connects to loopback `REFAINERY_NOC_MODULE_PORT` (default 8001). State lives in `rec/library.sqlite` under the state root. Keep both directories private and run a single instance.
 
-On the workstation the user service is `refainery-rec.service`. Replace `subscriptions.opml` atomically with an owned UTF-8 file, not a symlink or group/world-writable file. It is checked between collection rounds; `systemctl --user reload refainery-rec.service` requests an immediate recheck. Open **HELM → REC**. The factory reading room receives library changes automatically. HELM cannot ask REC to fetch feeds, even through global Sync Now.
+On the workstation the user service is `refainery-rec.service`. Replace either OPML file atomically with an owned UTF-8 file, not a symlink or group/world-writable file. Both are checked between collection rounds; `systemctl --user reload refainery-rec.service` requests an immediate recheck. Open **HELM → REC**. The factory reading room receives library changes automatically. HELM cannot ask REC to fetch feeds, even through global Sync Now.
 
 In `rec/settings.json`, set `refreshIntervalMinutes` to an integer from 1 through 1440 (default 15). Edit the source, preview the diff and apply this target. REC reloads the file between collection rounds or on SIGHUP. A change reschedules successful feeds from their last success, not from the edit time. Failures retain their independent backoff and Retry-After deadlines. Missing or invalid settings retain the last valid interval across restarts. Keep `module.key` and `subscriptions.opml` out of Git.
 
 Publishers must supply UTF-8 RSS/Atom; feed responses are limited to 4 MiB. REC uses the first usable supplied full content or summary. It never fetches an article page or an external Atom content source. Titles and previews are plain text. Item identity is scoped by subscription URL and uses publisher ID, then link, then the historical title/date fallback (including the old body fingerprint if untitled). Updating a conversion does not change that identity; a publisher changing the inputs of a fallback fingerprint still can.
 
 The server retains text versions and receipts; monitor disk space and back up SQLite consistently. HELM hydrates the newest 256 texts in batches of up to eight, and fetches older articles on demand. Its 128 MiB text budget excludes a pinned selection. Visible image references go through REC; only bounded JPEG/PNG responses are returned. Text remains available without the image. A bulk mark-read uses the displayed revision and may be rejected if the library changed; check the updated list and retry rather than silently marking new arrivals.
+
+## Podcast module wire
+
+`rec.sync` includes `newsStatus`, `podcastStatus` and the global `queueVersion` on the config row. `status` summarizes both: `invalid` takes precedence over `configured`, then `setup`. Source `active` is the union of `newsActive` and `podcastActive`; the corresponding `*Known` flags remain set for history. `title` and `folders` are News labels; `podcastTitle` and `podcastFolders` are independent. Existing `rec.read` bulk scopes accept these folder IDs as well as canonical source IDs.
+
+Item rows include enclosure metadata (`audioRef`, `audioMime`, `audioBytes`, `durationMs`, `artwork`, `season`, `episode`) and state (`readAt`, `expiresAt`, `eligible`, `positionMs`, `listenedAt`, `completedAt`, `queueIndex`). Times and positions use integer milliseconds; `queueIndex` starts at one. Blank strings or zero represent absent references or numbers. Publisher audio URLs remain private; scoped artwork is served by `rec.media` using `id` and `asset` without the document selector.
+
+NOC's `POST /api/rec/podcast` maps to `rec.podcast`, which takes `operationId`, `id` and an `action`: `checkpoint` accepts `positionMs`; `complete` clears the resume position, removes the queue entry and sets read; `enqueue` and `remove` accept the displayed `queueVersion`; `move` also takes `beforeId` (empty for the end). Only a changed order advances the version. Stale edits conflict. Matching retries and `rec.receipt` return the original `{accepted:true,id,operationId,action,cursor,queueVersion}` acknowledgment. `rec.audio` and explicit `rec.play` work through NOC over the module connection, never through a REC listener or a direct client request to the publisher.
 
 ## YouTube media integration
 
@@ -63,6 +73,8 @@ Run `npm ci`, `npm run check`, and `npm test` here for standalone checks. Node 2
 
 ```sh
 node --test refAInery-rec/tests/integration.mjs refAInery-rec/tests/document-rpc.mjs
+# With the sibling NOC podcast routes:
+node --test refAInery-rec/tests/podcast-rpc.mjs
 make -C refAInery-helm -j4 test analyze
 (cd refAInery-helm && bash scripts/test_noc_fixture.sh)
 (cd refAInery-helm && podman compose run --rm wasm-preview system-test)

@@ -22,12 +22,14 @@ test('registered REC producer RPC preserves the doc-v1 wire and verifies selecto
 });
 
 // @relation(RF-SW-TEST-REC-DOC-004, scope=line, role=Test)
-test('no catalog: descriptions do not introduce acquisition or playback RPCs', {timeout:15000}, async t=>{
+test('document selectors cannot authorize media acquisition or playback', {timeout:15000}, async t=>{
   const {hub,close,id}=await assembled(); t.after(close);
   const before=(await hub.callModule('rec','rec.sync',{})).result;
   const operationId='media-action-rejected';
-  for (const method of ['rec.catalog','rec.description','rec.acquire','rec.play']) {
-    assert.equal((await hub.callModule('rec',method,{id,format:'doc-v1',operationId})).status,404);
+  const params={id,format:'doc-v1',operationId};
+  assert.deepEqual((await hub.callModule('rec','rec.catalog',params)).result,{error:'invalid_request'});
+  for (const method of ['rec.description','rec.acquire','rec.play','rec.audio']) {
+    assert.equal((await hub.callModule('rec',method,params)).status,404);
   }
   assert.equal((await hub.callModule('rec','rec.receipt',{operationId})).status,404);
   assert.deepEqual((await hub.callModule('rec','rec.sync',{})).result,before);

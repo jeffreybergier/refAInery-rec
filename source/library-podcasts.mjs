@@ -1,0 +1,126 @@
+import { demand, identifier } from './document-wire.mjs';
+
+const day=24*60*60*1000;
+const itemDefaults={audioRef:'',audioMime:'',audioBytes:0,durationMs:0,artwork:'',season:0,episode:0,
+  readAt:0,expiresAt:0,eligible:false,positionMs:0,listenedAt:0,completedAt:0,queueIndex:0};
+export const episodeProjection=row=>row.type==='item' ? {...itemDefaults,...row} : row;
+const natural=n=>Number.isSafeInteger(n) && n>=0;
+const queueActions=new Set(['enqueue','remove','move']);
+
+export class PodcastState {
+  constructor(lib) {
+    const {db}=this.lib=lib;
+    // Only this index stores enclosure/artwork URLs. The change log, snapshots,
+    // bodies and receipt payloads never use them as audio/asset sources.
+    db.exec(`CREATE TABLE IF NOT EXISTS library_items(id TEXT PRIMARY KEY,source TEXT NOT NULL,
+      read INTEGER NOT NULL,eligible INTEGER NOT NULL,audio_url TEXT NOT NULL,artwork_url TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS library_items_unread ON library_items(source,id) WHERE read=0;
+      CREATE INDEX IF NOT EXISTS library_items_eligible ON library_items(source,id) WHERE eligible=1;
+      CREATE TABLE IF NOT EXISTS podcast_queue(id TEXT PRIMARY KEY,ordinal INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS podcast_queue_order ON podcast_queue(ordinal);`);
+    this.index=db.prepare(`INSERT INTO library_items VALUES(?,?,?,?,coalesce(?,''),coalesce(?,''))
+      ON CONFLICT(id) DO UPDATE SET read=excluded.read,eligible=excluded.eligible,
+      audio_url=coalesce(?,audio_url),artwork_url=coalesce(?,artwork_url)`);
+    this.unread=db.prepare(`SELECT data FROM library_items JOIN current USING(id) JOIN changes USING(seq)
+      WHERE library_items.source=? AND library_items.read=0`);
+    this.eligible=db.prepare(`SELECT data FROM library_items JOIN current USING(id) JOIN changes USING(seq)
+      WHERE library_items.source=? AND library_items.eligible=1`);
+    this.pending=db.prepare('SELECT 1 FROM pending_memberships WHERE source=? AND collection=?');
+    this.audioById=db.prepare(`SELECT data,audio_url FROM library_items JOIN current USING(id) JOIN changes USING(seq)
+      WHERE library_items.id=? AND audio_url<>''`);
+    this.auto=db.prepare(`SELECT data,audio_url FROM library_items JOIN current USING(id) JOIN changes USING(seq)
+      WHERE library_items.eligible=1`);
+    this.art=db.prepare('SELECT artwork_url FROM library_items WHERE id=?');
+  }
+  track(row,{audioUrl=null,artworkUrl=null}={}) {
+    this.index.run(row.id,row.source,+!!row.read,+row.eligible,audioUrl,artworkUrl,audioUrl,artworkUrl);
+  }
+  artwork(id) { return this.art.get(id)?.artwork_url; }
+
+  // @relation(RF-SW-REC-013, RF-SW-REC-POD-002, scope=range_start, role=Implementation)
+  canAcquire(source) {
+    return !!this.lib.get(source)?.podcastActive && !this.pending.get(source,'podcast');
+  }
+  readState(item,read,now,baseline=false) {
+    if (item.read===read) return item;
+    return {...item,read,readAt:read ? now : 0,expiresAt:read && !baseline ? now+day : 0,
+      eligible:!read && !!item.audioRef && this.canAcquire(item.source)};
+  }
+  markSourceRead(source,now,baseline=false) {
+    for (const {data} of this.unread.all(source)) this.lib.put(this.readState(JSON.parse(data),true,now,baseline));
+  }
+  deactivate(source) {
+    for (const {data} of this.eligible.all(source)) this.lib.put({...JSON.parse(data),eligible:false});
+  }
+  audio(row,active) {
+    const item=JSON.parse(row.data);
+    return {id:item.id,ref:item.audioRef,url:row.audio_url,mime:item.audioMime,bytes:item.audioBytes,
+      eligible:item.eligible,expiresAt:item.expiresAt,active:active ?? !!this.lib.get(item.source)?.podcastActive};
+  }
+  audioFor(id) {
+    const row=identifier(id) && this.audioById.get(id);
+    return row ? this.audio(row) : null;
+  }
+  *candidates() {
+    for (const row of this.auto.iterate()) yield this.audio(row,true);
+  }
+  // @relation(RF-SW-REC-013, RF-SW-REC-POD-002, scope=range_end)
+
+  // @relation(RF-SW-REC-POD-004, scope=range_start, role=Implementation)
+  mutate(p) {
+    demand(p && typeof p==='object' && !Array.isArray(p));
+    const {operationId,id,action,positionMs,queueVersion,beforeId}=p;
+    const queued=queueActions.has(action);
+    const fields=['operationId','id','action',...(action==='checkpoint' ? ['positionMs'] : queued ?
+      ['queueVersion',...(action==='move' ? ['beforeId'] : [])] : [])];
+    demand(identifier(id) && Object.keys(p).length===fields.length && fields.every(key=>Object.hasOwn(p,key)) &&
+      (queued ? natural(queueVersion) && (action!=='move' || beforeId==='' || identifier(beforeId)) :
+        action==='complete' || (action==='checkpoint' && natural(positionMs))));
+    const lib=this.lib;
+    return lib.mutate(operationId,{operationId,id,action,positionMs,queueVersion,beforeId},()=>{
+      const item=lib.item(id), config=lib.get('config');
+      demand(lib.get(item.source)?.podcastKnown,404);
+      let orderChanged;
+      if (queued) {
+        demand(config.queueVersion===queueVersion,409);
+        orderChanged=this.editQueue(id,action,beforeId,item.queueIndex);
+      } else {
+        const now=lib.now();
+        if (action==='checkpoint') lib.put({...item,positionMs,listenedAt:now});
+        else {
+          orderChanged=this.editQueue(id,'remove','',item.queueIndex,false);
+          lib.put({...this.readState(item,true,now),positionMs:0,listenedAt:now,completedAt:now,queueIndex:0});
+        }
+      }
+      if (orderChanged) { config.queueVersion++; lib.put(config); }
+      return {accepted:true,id,operationId,action,cursor:lib.cursor(),queueVersion:config.queueVersion};
+    });
+  }
+  editQueue(id,action,beforeId,index,publishRemoved=true) {
+    if ((action==='remove' && !index) || (action==='enqueue' && index)) return;
+    if (action==='move') {
+      demand(index,409);
+      if (beforeId===id) return;
+    }
+    const {db}=this.lib;
+    const prior=db.prepare('SELECT id FROM podcast_queue ORDER BY ordinal').all().map(row=>row.id);
+    const next=prior.filter(entry=>entry!==id);
+    if (action!=='remove') {
+      const target=beforeId ? next.indexOf(beforeId) : next.length;
+      demand(target>=0,409);
+      next.splice(target,0,id);
+    }
+    if (prior.length===next.length && prior.every((entry,i)=>entry===next[i])) return;
+    if (action==='remove') {
+      db.prepare('DELETE FROM podcast_queue WHERE id=?').run(id);
+      if (publishRemoved) this.lib.put({...this.lib.item(id),queueIndex:0});
+    }
+    const set=db.prepare('INSERT OR REPLACE INTO podcast_queue VALUES(?,?)');
+    for (const [i,entry] of next.entries()) if (prior[i]!==entry) {
+      set.run(entry,i+1);
+      this.lib.put({...this.lib.item(entry),queueIndex:i+1});
+    }
+    return true;
+  }
+  // @relation(RF-SW-REC-POD-004, scope=range_end)
+}

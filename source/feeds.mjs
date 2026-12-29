@@ -3,6 +3,7 @@ import { parseFragment } from 'parse5';
 import { key } from './identity.mts';
 import { convertHtml } from './document-html.mts';
 import { canonical, literal, maxDocumentBytes, profile } from './document-text.mts';
+import { audioKind, audioMime as canonicalAudioMime } from './podcast-audio-format.mjs';
 
 export { key } from './identity.mts';
 export function link(value, base) {
@@ -36,6 +37,8 @@ function xml(input, base) {
       const uri=ns[name.slice(0,split)], local=name.slice(split+1);
       if (uri==='http://www.w3.org/2005/Atom' || uri==='http://www.w3.org/1999/xhtml') name=local;
       if (uri==='http://purl.org/rss/1.0/modules/content/') name='content:'+local;
+      if (/^https?:\/\/www\.itunes\.com\/dtds\/podcast-1\.0\.dtd$/.test(uri ?? '') ||
+          (uri===undefined && name.startsWith('itunes:'))) name='podcast:'+local;
     }
     const ownBase = link(a['xml:base'],parent.base);
     const node = { name:name.toLowerCase(), ns, namespace, a, nodes:[], base:ownBase || parent.base,
@@ -152,6 +155,36 @@ function normalize(node, atom, base) {
   return Buffer.byteLength(body)>maxDocumentBytes ? {body:'',summary,images:{},oversized:true} : {body,summary,images:{}};
 }
 
+// @relation(RF-SW-REC-POD-001, scope=range_start, role=Implementation)
+const mediaLink = (value,base) => link(value,base).split('#',1)[0];
+const integer = value => /^\d+$/.test(value ?? '') && Number.isSafeInteger(Number(value)) ? Number(value) : 0;
+function duration(value) {
+  if (!/^(?:\d+:){0,2}\d+(?:\.\d{1,3})?$/.test(value)) return 0;
+  const parts=value.split(':').map(Number);
+  if (parts.slice(1).some(part=>part>=60)) return 0;
+  const ms=Math.round(1000*parts.reduce((total,part)=>60*total+part,0));
+  return Number.isSafeInteger(ms) ? ms : 0;
+}
+function artwork(n,atom) {
+  const tagged=child(n,'podcast:image'), image=child(n,'image');
+  return mediaLink(tagged?.a.href,tagged?.base) || (atom ?
+    ['logo','icon'].map(name=>child(n,name)).map(node=>mediaLink(text(node),node?.base)).find(Boolean) ?? '' :
+    mediaLink(text(image && child(image,'url')),image && child(image,'url')?.base));
+}
+function enclosure(n,atom) {
+  for (const node of children(n,atom ? 'link' : 'enclosure')) {
+    if (atom && node.a.rel?.trim().toLowerCase()!=='enclosure') continue;
+    const audioMime=canonicalAudioMime(audioKind(node.a.type));
+    if (!audioMime) continue;
+    const audioUrl=mediaLink(atom ? node.a.href : node.a.url,node.base);
+    if (!audioUrl) continue;
+    const audioBytes=integer(node.a.length?.trim());
+    return {audioUrl,audioMime,audioBytes};
+  }
+  return {audioUrl:'',audioMime:'',audioBytes:0};
+}
+// @relation(RF-SW-REC-POD-001, scope=range_end)
+
 // @relation(RF-SW-REC-DOC-001, scope=range_start, role=Implementation)
 // @relation(RF-SW-REC-DOC-003, scope=range_start, role=Implementation)
 export function feed(input, source, base=source) {
@@ -161,6 +194,7 @@ export function feed(input, source, base=source) {
   const nodes = children(channel,atom ? 'entry' : 'item');
   check(nodes.length <= 2000);
   const items = [];
+  const showArtwork=artwork(channel,atom);
   for (const n of nodes) {
     const target = children(n,'link').find(c => !c.a.rel || c.a.rel === 'alternate');
     const url = link(atom ? target?.a.href : text(target),target?.base);
@@ -175,7 +209,8 @@ export function feed(input, source, base=source) {
       result = convert(summary);
       kind = result.body || result.oversized ? 'summary' : 'link';
     }
-    if (!url && kind==='link' && !title && !guid) continue;
+    const audio=enclosure(n,atom);
+    if (!url && kind==='link' && !title && !guid && !audio.audioUrl) continue;
     let identity;
     if (guid || url) identity = guid ? ['id',guid] : ['link',url];
     else {
@@ -194,14 +229,25 @@ export function feed(input, source, base=source) {
         }
         if (!oldBody && !title) oldBody=key(text(full),text(summary));
       }
-      identity = ['fallback',oldTitle,date,oldBody];
+      // Only newly supported audio-only entries need this fallback. Do not
+      // incorporate an enclosure into the existing prose item's identity.
+      identity = !title && kind==='link' && audio.audioUrl ? ['enclosure',audio.audioUrl] : ['fallback',oldTitle,date,oldBody];
     }
     const id = key(source, identity);
     const state = result.oversized ? 'oversized' : kind==='link' ? 'unavailable' : 'ready';
-    items.push({ id, source:key(source), title:title || '(Untitled)', url, kind, body:result.body, images:result.images,
+    // @relation(RF-SW-REC-POD-001, scope=range_start, role=Implementation)
+    const artworkUrl=artwork(n,atom) || showArtwork;
+    const audioRef=audio.audioUrl ? key('podcast-audio',id,audio.audioUrl,audio.audioMime,audio.audioBytes) : '';
+    // An alternate link can repeat the enclosure. Keep its identity input,
+    // but don't turn a private transfer source into a client-facing link.
+    const original=url.split('#',1)[0]===audio.audioUrl ? '' : url;
+    items.push({ id, source:key(source), title:title || '(Untitled)', url:original, kind, body:result.body, images:result.images,
       profile, state, author:compact(atom ? field(child(n,'author') || child(channel,'author') || n,'name') :
         field(n,'author') || field(n,'dc:creator'),96), published:Date.parse(date) || 0,
-      summary:compact(result.summary,180) });
+      summary:compact(result.summary,180), ...audio, audioRef, artworkUrl, artwork:artworkUrl ? key('podcast-artwork',id,artworkUrl) : '',
+      durationMs:duration(field(n,'podcast:duration')), season:integer(field(n,'podcast:season')),
+      episode:integer(field(n,'podcast:episode')) });
+    // @relation(RF-SW-REC-POD-001, scope=range_end)
   }
   return items;
 }

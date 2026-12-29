@@ -1,20 +1,14 @@
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
-import { key, subscriptions } from './feeds.mjs';
+import { collectionProjection, configure, migrateSubscriptions, scopeSources } from './library-subscriptions.mjs';
+import { episodeProjection, PodcastState } from './library-podcasts.mjs';
 
 import { profile } from './document-text.mts';
 import { batch, continuation, demand, identifier, jsonBytes, legacyPage, maxResponseBytes, page,
   publication, selector, unavailable } from './document-wire.mjs';
 export { demand } from './document-wire.mjs';
 const operation = s => typeof s==='string' && /^[a-zA-Z0-9_-]{8,128}$/.test(s);
-function folders(paths) {
-  const rows = new Map();
-  for (const path of paths) for (let i=0;i<path.length;i++) {
-    const id=key('folder',path.slice(0,i+1));
-    rows.set(id,{id,title:path[i],parent:i ? key('folder',path.slice(0,i)) : ''});
-  }
-  return [...rows.values()];
-}
+const projection = row=>episodeProjection(collectionProjection(row));
 
 // The stable numeric order doubles as the catalog's keyset sort order. The
 // unlisted kinds are joined into visible rows at the snapshot high-water mark.
@@ -49,7 +43,8 @@ function mediaRecord(kind,value) {
 }
 
 export class Library {
-  constructor(file) {
+  constructor(file,now=Date.now) {
+    this.now=now;
     this.db = new DatabaseSync(file);
     this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=2000;
       CREATE TABLE IF NOT EXISTS identity(epoch TEXT PRIMARY KEY);
@@ -75,12 +70,23 @@ export class Library {
     });
     // @relation(RF-SW-REC-DOC-003, scope=range_end)
     this.intervalMs=this.db.prepare('SELECT minutes FROM schedule').get().minutes*60000;
-    this.epoch=this.db.prepare('SELECT epoch FROM identity').get()?.epoch;
-    if (!this.epoch) {
-      this.epoch=randomUUID();
-      this.db.prepare('INSERT INTO identity VALUES(?)').run(this.epoch);
-      this.put({type:'config',id:'config',status:'setup'});
-    }
+    this.atomic(()=>{
+      this.epoch=this.db.prepare('SELECT epoch FROM identity').get()?.epoch;
+      if (!this.epoch) {
+        this.epoch=randomUUID();
+        this.db.prepare('INSERT INTO identity VALUES(?)').run(this.epoch);
+      }
+      const legacy=migrateSubscriptions(this);
+      this.podcasts=new PodcastState(this);
+      if (legacy) {
+        let after='';
+        const items=this.db.prepare(`SELECT current.id,data FROM current JOIN changes USING(seq)
+          WHERE current.id>? AND json_extract(data,'$.type')='item' ORDER BY current.id LIMIT 256`);
+        for (let page; (page=items.all(after)).length; after=page.at(-1).id) {
+          for (const {data} of page) this.put(JSON.parse(data));
+        }
+      }
+    });
   }
   close() { this.db.close(); }
   atomic(fn) {
@@ -156,36 +162,15 @@ export class Library {
     const row=this.db.prepare('SELECT data FROM current JOIN changes USING(seq) WHERE current.id=?').get(id);
     return row && JSON.parse(row.data);
   }
-  put(row) {
+  put(row,assets) {
+    row=projection(row);
     const data=JSON.stringify(row);
     if (data===JSON.stringify(this.get(row.id))) return;
+    if (row.type==='item') this.podcasts.track(row,assets);
     const {lastInsertRowid}=this.db.prepare('INSERT INTO changes(id,data) VALUES(?,?)').run(row.id,data);
     this.db.prepare('INSERT OR REPLACE INTO current VALUES(?,?)').run(row.id,lastInsertRowid);
   }
-  configure(input) {
-    let list;
-    try { list=subscriptions(input); } catch {
-      if (input!==undefined || this.get('config').status!=='setup') this.put({type:'config',id:'config',status:'invalid'});
-      return false;
-    }
-    this.atomic(()=>{
-      const removed=new Set(this.db.prepare('SELECT id FROM sources WHERE active=1').all().map(r=>r.id));
-      for (const s of list) {
-        removed.delete(s.id);
-        const prev=this.get(s.id);
-        this.db.prepare(`INSERT INTO sources(id,url,active,due) VALUES(?,?,1,0)
-          ON CONFLICT(id) DO UPDATE SET active=1,due=0 WHERE active=0`).run(s.id,s.url);
-        this.put({type:'source',id:s.id,title:s.title,active:true,folders:folders(s.paths),
-          success:prev?.success || 0,failed:prev?.failed || false});
-      }
-      for (const id of removed) {
-        this.db.prepare('UPDATE sources SET active=0 WHERE id=?').run(id);
-        this.put({...this.get(id),active:false,folders:[]});
-      }
-      this.put({type:'config',id:'config',status:'configured'});
-    });
-    return true;
-  }
+  configure(input,collection='news') { return configure(this,input,collection); }
   // @relation(RF-SW-REC-003, scope=range_start, role=Implementation)
   schedule(input) {
     const settings=JSON.parse(input);
@@ -209,9 +194,15 @@ export class Library {
     this.atomic(()=>{
       const source=this.get(s.id);
       if (!source?.active) return;
+      // @relation(RF-SW-REC-013, scope=range_start, role=Implementation)
+      // A successful canonical snapshot (also a validated 304) covers all
+      // additions still pending at commit, across both OPML files.
+      const baseline=!!this.db.prepare('SELECT 1 FROM pending_memberships WHERE source=?').get(s.id);
+      const automatic=!baseline && source.podcastActive;
+      const readNow=baseline ? this.now() : 0;
       // @relation(RF-SW-REC-DOC-002, scope=range_start, role=Implementation)
       // @relation(RF-SW-REC-DOC-003, scope=range_start, role=Implementation)
-      for (const {body,images,profile:inputProfile,state,...item} of items || []) {
+      for (const {body,images,profile:inputProfile,state,audioUrl='',artworkUrl='',...item} of items || []) {
         demand(inputProfile===profile,503);
         const prev=this.get(item.id);
         let ref;
@@ -227,11 +218,18 @@ export class Library {
           this.db.prepare('INSERT OR IGNORE INTO bodies VALUES(?,?,?)').run(ref,doc.body,doc.images);
           this.db.prepare('INSERT OR IGNORE INTO document_bodies VALUES(?,?)').run(ref,JSON.stringify(doc.descriptor));
         }
-        this.put({type:'item',...item,ref,received:prev?.received ?? now,read:prev?.read ?? false});
+        const row=episodeProjection({...prev,type:'item',...item,ref,received:prev?.received ?? now,read:prev?.read ?? false,
+          eligible:automatic && !prev?.read && !!item.audioRef});
+        this.put(baseline ? this.podcasts.readState(row,true,readNow,true) : row,{audioUrl,artworkUrl});
       }
       // @relation(RF-SW-REC-DOC-003, scope=range_end)
       // @relation(RF-SW-REC-DOC-002, scope=range_end)
+      if (baseline) {
+        this.podcasts.markSourceRead(s.id,readNow,true); // Includes rotated-out items and 304 responses.
+        this.db.prepare('DELETE FROM pending_memberships WHERE source=?').run(s.id);
+      }
       this.put({...source,success:now,failed:false});
+      // @relation(RF-SW-REC-013, scope=range_end)
       this.db.prepare(`UPDATE sources SET due=?,failures=0,etag=?,modified=? WHERE id=?`).run(
         now+this.intervalMs,headers.etag ?? (items ? null : s.etag ?? null),
         headers['last-modified'] ?? (items ? null : s.modified ?? null),s.id);
@@ -239,9 +237,11 @@ export class Library {
   }
   fail(s,now,retry=0) {
     this.atomic(()=>{
+      const source=this.get(s.id);
+      if (!source?.active) return;
       const wait=Math.min(86400000,Math.max(retry,60000*2**Math.min(9,s.failures)));
       this.db.prepare('UPDATE sources SET due=?,failures=failures+1 WHERE id=?').run(now+wait,s.id);
-      this.put({...this.get(s.id),failed:true});
+      this.put({...source,failed:true});
     });
   }
   // @relation(RF-SW-REC-003, scope=range_end)
@@ -283,7 +283,14 @@ export class Library {
   image(id,asset,params={}) {
     const v1=selector(params,['id','asset','format','ref']);
     demand(identifier(asset) && (!v1 && params.ref===undefined || identifier(params.ref)));
-    const {ref}=this.item(id);
+    const {ref,artwork}=this.item(id);
+    // Artwork has a distinct item-scoped key. It is not a document asset,
+    // and does not relax the document selector's revision and manifest checks.
+    if (!v1 && params.ref===undefined && asset===artwork) {
+      const url=this.podcasts.artwork(id);
+      demand(url,404);
+      return url;
+    }
     if (params.ref!==undefined) {
       demand(params.ref===ref,404);
       const row=this.db.prepare('SELECT descriptor FROM document_bodies WHERE ref=?').get(ref);
@@ -296,6 +303,10 @@ export class Library {
   }
   // @relation(RF-SW-REC-DOC-002, scope=range_end)
   head() { return this.db.prepare('SELECT max(seq) AS seq FROM changes').get().seq; }
+  cursor() { return `${this.epoch}:${this.head()}`; }
+  podcast(p) { return this.podcasts.mutate(p); }
+  podcastAudio(id) { return this.podcasts.audioFor(id); }
+  podcastCandidates() { return this.podcasts.candidates(); }
   // @relation(RF-SW-REC-006, scope=range_start, role=Implementation)
   // Snapshot pages select the latest version of each key at the same high-water
   // mark. Later edits cannot move a row across that boundary. Bodies live apart.
@@ -317,7 +328,7 @@ export class Library {
     for (const row of this.db.prepare(query).iterate(seq,until,...(snapshot?[until]:[]))) {
       bytes+=Buffer.byteLength(row.data);
       if (bytes>512000 && rows.length) break;
-      const value=JSON.parse(row.data);
+      const value=projection(JSON.parse(row.data));
       if (v1) {
         if (value.type==='item') {
           const doc=descriptor.get(value.ref);
@@ -340,29 +351,33 @@ export class Library {
     demand(row,404);
     return JSON.parse(row.result);
   }
-  read(p) {
-    const {operationId,id,scope,cursor,read}=p;
-    const bulk=scope!==undefined;
-    demand(operation(operationId) && typeof read==='boolean' && (bulk ?
-      identifier(scope) && typeof cursor==='string' && cursor.length<=128 && read && id===undefined :
-      identifier(id) && cursor===undefined));
-    demand(Object.keys(p).length===(bulk?4:3));
-    const payload=JSON.stringify({operationId,id,scope,cursor,read});
+  mutate(operationId,intent,apply) {
+    demand(operation(operationId));
+    const payload=JSON.stringify(intent);
     return this.atomic(()=>{
       const old=this.db.prepare('SELECT * FROM receipts WHERE op=?').get(operationId);
       if (old) { demand(old.payload===payload,409); return JSON.parse(old.result); }
-      if (bulk) {
-        demand(cursor===`${this.epoch}:${this.head()}`,409);
-        const ids=this.db.prepare('SELECT id FROM sources WHERE active=1').all().map(r=>r.id)
-          .filter(s=>s===scope || this.get(s).folders.some(f=>f.id===scope));
-        demand(ids.length,404);
-        const changes=this.db.prepare(`SELECT data FROM current JOIN changes USING(seq)
-          WHERE json_extract(data,'$.source') IN (SELECT value FROM json_each(?)) AND json_extract(data,'$.read')=0`).all(JSON.stringify(ids));
-        for (const {data} of changes) this.put({...JSON.parse(data),read});
-      } else this.put({...this.item(id),read});
-      const result={operationId,id:id ?? scope,read,accepted:true,cursor:`${this.epoch}:${this.head()}`};
+      const result=apply();
       this.db.prepare('INSERT INTO receipts VALUES(?,?,?)').run(operationId,payload,JSON.stringify(result));
       return result;
+    });
+  }
+  read(p) {
+    const {operationId,id,scope,cursor,read}=p;
+    const bulk=scope!==undefined;
+    demand(typeof read==='boolean' && (bulk ?
+      identifier(scope) && typeof cursor==='string' && cursor.length<=128 && read && id===undefined :
+      identifier(id) && cursor===undefined));
+    demand(Object.keys(p).length===(bulk?4:3));
+    return this.mutate(operationId,{operationId,id,scope,cursor,read},()=>{
+      const now=this.now();
+      if (bulk) {
+        demand(cursor===this.cursor(),409);
+        const ids=scopeSources(this,scope);
+        demand(ids.length,404);
+        for (const source of ids) this.podcasts.markSourceRead(source,now);
+      } else this.put(this.podcasts.readState(this.item(id),read,now));
+      return {operationId,id:id ?? scope,read,accepted:true,cursor:this.cursor()};
     });
   }
   // @relation(RF-SW-REC-005, scope=range_end)

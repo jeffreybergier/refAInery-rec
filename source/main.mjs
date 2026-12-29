@@ -13,6 +13,7 @@ import { createYouTubeProvider, migrate as migrateProvider } from './youtube-pro
 import { createYouTubeCatalog, migrate as migrateCatalog } from './youtube-catalog.mjs';
 import { createMediaAcquisition, migrate as migrateAcquisition } from './media-acquisition.mjs';
 import { createViewingHistory, migrate as migrateViewing } from './viewing-history.mjs';
+import { createPodcastAudio } from './podcast-audio.mjs';
 
 // @relation(RF-SW-REC-001, scope=range_start, role=Implementation)
 const env=process.env;
@@ -109,16 +110,25 @@ async function run() {
   const lockPath=join(state,'service-lock.sqlite'), dbPath=join(state,'library.sqlite');
   await privateDbPath(lockPath);
   const lock=new DatabaseSync(lockPath);
-  let db, hup, reloading;
+  let db, audio, hup, reloading;
   try {
     lock.exec('PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE');
     await Promise.all([dbPath,`${dbPath}-wal`,`${dbPath}-shm`].map(privateDbPath));
     db=new Library(dbPath);
     const runtime=await setupMedia(db,config,state);
-    let previous=null, previousSettings;
+    // @relation(RF-SW-REC-POD-002, scope=range_start, role=Implementation)
+    const privateDirPath=join(state,'podcasts');
+    await privateDir(privateDirPath,true);
+    audio=createPodcastAudio(db,{root:privateDirPath,signal});
+    const podcasts=lane('podcast audio',1000,()=>audio.step());
+    // @relation(RF-SW-REC-POD-002, scope=range_end)
+    // @relation(RF-SW-REC-002, scope=range_start, role=Implementation)
+    const inputs=[['news','subscriptions.opml'],['podcast','podcasts.opml']];
+    const previous=new Map();
+    let previousSettings;
     async function reloadFiles() {
       const optional=name=>file(config,name).catch(e=>e.code==='ENOENT'?undefined:'');
-      const [settings,input]=await Promise.all([optional('settings.json'),optional('subscriptions.opml')]);
+      const [settings,...opml]=await Promise.all([optional('settings.json'),...inputs.map(([,name])=>optional(name))]);
       if (settings!==previousSettings) {
         if (settings!==undefined) {
           try { db.schedule(settings); } catch {
@@ -127,14 +137,19 @@ async function run() {
         }
         previousSettings=settings;
       }
-      if (previous!==input) { db.configure(input); previous=input; }
+      for (const [i,[collection]] of inputs.entries()) {
+        if (previous.has(collection) && previous.get(collection)===opml[i]) continue;
+        db.configure(opml[i],collection);
+        previous.set(collection,opml[i]);
+      }
     }
     const reload=()=>reloading ??= reloadFiles().finally(()=>{reloading=undefined;});
     await reload();
     const rss=lane('RSS collection',5000,async()=>{ await reload(); if (!signal.aborted) await collect(db); });
     hup=()=>{
-      if (!signal.aborted) void reload().catch(()=>console.error('REC: RSS reload failed.'));
+      if (!signal.aborted) void reload().catch(()=>console.error('REC: RSS reload failed.')).finally(rss.wake);
     };
+    // @relation(RF-SW-REC-002, scope=range_end)
     process.on('SIGHUP',hup);
     function dispatch(method,p,deliverySignal) {
       switch (method) {
@@ -143,17 +158,22 @@ async function run() {
         case 'rec.item': return db.item(p.id);
         case 'rec.media': return media(db,p);
         case 'rec.read': return db.read(p);
+        // @relation(RF-SW-REC-POD-004, scope=line, role=Implementation)
+        case 'rec.podcast': return db.podcast(p);
         case 'rec.receipt': return db.receipt(p.operationId);
+        // @relation(RF-SW-REC-POD-002, scope=line, role=Implementation)
+        case 'rec.audio': case 'rec.play': return audio.request(method,p,deliverySignal);
         default: if (isMediaMethod(method)) return runtime.dispatch(method,p,deliverySignal);
       }
       demand(false,404);
     }
     const peer=lane('peer connection',1000,()=>connect(port,key,dispatch,signal));
-    await Promise.all([peer.run(),rss.run(),runtime.discovery.run(),runtime.jobs.run()]);
+    await Promise.all([peer.run(),rss.run(),podcasts.run(),runtime.discovery.run(),runtime.jobs.run()]);
   } finally {
     if (hup) process.off('SIGHUP',hup);
     await reloading?.catch(()=>{});
-    try { db?.close(); } finally { lock.close(); }
+    try { await audio?.close(); }
+    finally { try { db?.close(); } finally { lock.close(); } }
   }
 }
 // @relation(RF-SW-REC-001, scope=range_end)

@@ -57,7 +57,9 @@ export function connect(port, key, dispatch, signal) {
       }
       const fail = status => send({ id, error: { code: -32000, message: 'REC request failed', data: { status } } });
       const isMedia=isMediaMethod(method);
-      if (isMedia && duplicateKey(data.toString())) return send({id,result:{error:'invalid_request'}});
+      const podcast=method==='rec.podcast' || method==='rec.play' || method==='rec.audio';
+      if ((isMedia || podcast) && duplicateKey(data.toString()))
+        return isMedia ? send({id,result:{error:'invalid_request'}}) : fail(400);
       if (busy >= 8) return isMedia ? send({id,result:{error:'rec_unavailable'}}) : fail(503);
       if (delivery.signal.aborted) return;
       busy++;

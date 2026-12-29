@@ -8,6 +8,8 @@ import { once } from 'node:events';
 import { randomBytes } from 'node:crypto';
 import { WebSocketServer } from 'ws';
 import { DatabaseSync } from 'node:sqlite';
+import { Library } from '../source/library.mjs';
+import { feed, subscriptions } from '../source/feeds.mjs';
 
 const checkout=join(import.meta.dirname,'..');
 // @relation(RF-SWT-REC-001, scope=line, role=Test)
@@ -26,8 +28,8 @@ test('reject missing or absolute data roots before creating state',t=>{
   }
 });
 
-// @relation(RF-SWT-REC-001, scope=line, role=Test)
-test('isolated process: setup, configuration reload and no private listener',{timeout:10000},async t=>{
+// @relation(RF-SWT-REC-001, RF-SWT-REC-POD-001, scope=line, role=Test)
+test('isolated process: setup, independent configuration reload and no private listener',{timeout:10000},async t=>{
   const root=mkdtempSync(join(tmpdir(),'rec-'));
   t.after(()=>rmSync(root,{recursive:true,force:true}));
   const hub=new WebSocketServer({host:'127.0.0.1',port:0}); await once(hub,'listening'); t.after(()=>hub.close());
@@ -45,8 +47,9 @@ test('isolated process: setup, configuration reload and no private listener',{ti
   const receive=async()=>JSON.parse((await once(ws,'message'))[0]);
   const send=msg=>ws.send(JSON.stringify({jsonrpc:'2.0',...msg}));
   send({id:(await receive()).id,result:{registered:true}});
-  const config=async()=>{send({method:'rec.sync',id:'x'});return (await receive()).result.rows[0].status;};
-  assert.equal(await config(),'setup');
+  const config=async()=>{send({method:'rec.sync',id:'x'});return (await receive()).result.rows.find(r=>r.type==='config');};
+  assert.equal((await config()).status,'setup');
+  assert.equal((await config()).podcastStatus,'setup');
   // No cookie or extractor setup is needed to register or serve the catalog.
   send({method:'rec.catalog',id:'catalog',params:{cursor:null}});
   assert.equal((await receive()).result.rows[0].kind,'sync');
@@ -65,10 +68,58 @@ test('isolated process: setup, configuration reload and no private listener',{ti
   writeFileSync(join(dir,'settings.json'),'{"refreshIntervalMinutes":7}');
   writeFileSync(join(dir,'subscriptions.opml'),'<opml><body/></opml>');
   proc.kill('SIGHUP');
-  for(let i=0;i<25 && await config()!=='configured';i++) await new Promise(r=>setTimeout(r,40));
-  assert.equal(await config(),'configured');
+  for(let i=0;i<25 && (await config()).newsStatus!=='configured';i++) await new Promise(r=>setTimeout(r,40));
+  assert.equal((await config()).status,'configured');
+  assert.equal((await config()).podcastStatus,'setup');
   assert.equal(interval(),7);
+  writeFileSync(join(dir,'podcasts.opml'),'<opml><body>');
+  proc.kill('SIGHUP');
+  for(let i=0;i<25 && (await config()).podcastStatus!=='invalid';i++) await new Promise(r=>setTimeout(r,40));
+  assert.equal((await config()).newsStatus,'configured');
+  assert.equal((await config()).podcastStatus,'invalid');
+  writeFileSync(join(dir,'podcasts.opml'),'<opml><body/></opml>');
+  proc.kill('SIGHUP');
+  for(let i=0;i<25 && (await config()).podcastStatus!=='configured';i++) await new Promise(r=>setTimeout(r,40));
+  assert.equal((await config()).podcastStatus,'configured');
   send({method:'rec.refresh',id:'forbidden'});
   assert.equal((await receive()).error.data.status,404);
-  proc.kill();await once(proc,'exit');
+  proc.kill();assert.deepEqual(await once(proc,'exit'),[0,null]);
+});
+
+// @relation(RF-SWT-HELM-POD-001, RF-SWT-REC-POD-002, scope=line, role=Test)
+test('isolated process dispatches podcast mutations, receipts and audio methods over the REC peer',{timeout:10000},async t=>{
+  const root=mkdtempSync(join(tmpdir(),'rec-wire-'));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const hub=new WebSocketServer({host:'127.0.0.1',port:0}); await once(hub,'listening'); t.after(()=>hub.close());
+  const config=join(root,'cfg','rec'), state=join(root,'state','rec');
+  for (const dir of [config,state]) mkdirSync(dir,{recursive:true,mode:0o700});
+  writeFileSync(join(config,'module.key'),randomBytes(32).toString('hex'),{mode:0o600});
+  const opml='<opml><body><outline xmlUrl="https://fixture.invalid/"/></body></opml>';
+  const [source]=subscriptions(opml), [item]=feed('<feed><entry><id>fixture</id><title>Episode</title></entry></feed>',source.url);
+  writeFileSync(join(config,'podcasts.opml'),opml);
+  const path=join(state,'library.sqlite'); writeFileSync(path,'',{mode:0o600});
+  const db=new Library(path);
+  try {db.configure(opml,'podcast'); db.receive(source,[item],{},Date.now());} finally {db.close();}
+  const proc=spawn(process.execPath,['source/main.mjs'],{cwd:checkout,env:{
+    REFAINERY_CONFIG_DIR:relative(checkout,join(root,'cfg')),
+    REFAINERY_STATE_DIR:relative(checkout,join(root,'state')),
+    REFAINERY_NOC_MODULE_PORT:String(hub.address().port),
+  }});
+  t.after(()=>proc.kill());
+  const [ws]=await Promise.race([once(hub,'connection'),once(proc,'exit').then(()=>{throw Error('startup failed');})]);
+  const receive=async()=>JSON.parse((await once(ws,'message'))[0]);
+  const send=msg=>ws.send(JSON.stringify({jsonrpc:'2.0',...msg}));
+  send({id:(await receive()).id,result:{registered:true}});
+  async function call(method,params) { send({method,id:method,params}); return receive(); }
+  const operationId='wire-resume', id=item.id;
+  const {result:ack}=await call('rec.podcast',{operationId,id,action:'checkpoint',positionMs:300});
+  assert.equal(ack?.accepted,true); assert.equal(ack.action,'checkpoint');
+  assert.deepEqual((await call('rec.receipt',{operationId})).result,ack);
+  ws.send(`{"jsonrpc":"2.0","id":"duplicate","method":"rec.podcast","params":{"id":"${id}","operationId":"wire-duplicate","action":"checkpoint","positionMs":10,"positionMs":11}}`);
+  assert.equal((await receive()).error.data.status,400);
+  assert.equal((await call('rec.item',{id})).result.positionMs,300);
+  const ref='a'.repeat(64), session='fixture-session';
+  assert.equal((await call('rec.audio',{id,ref,offset:0,length:1,version:''})).error.data.status,404);
+  assert.deepEqual((await call('rec.play',{id,ref,session,release:true})).result,{id,ref,session,released:true});
+  proc.kill();assert.deepEqual(await once(proc,'exit'),[0,null]);
 });
