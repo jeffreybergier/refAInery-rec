@@ -64,7 +64,7 @@ async function rejectProtected(who, audio, replay, operation, receiptId) {
   await lookup(who, receiptId, 401);
 }
 
-// @relation(RF-SW-NOC-POD-001, scope=line, role=Test)
+// @relation(RF-SWT-REC-POD-002, scope=line, role=Test)
 test('podcast access is equal across both PATs and loopback, with isolated scopes and revocation', { timeout: 30000 }, async t => {
   const stack = await startJourney({ archive: 1, authTest: true, signal: t.signal });
   t.after(stack.close);
