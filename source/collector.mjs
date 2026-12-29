@@ -3,7 +3,7 @@ import https from 'node:https';
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import ipaddr from 'ipaddr.js';
-import { demand } from './library.mjs';
+import { demand } from './document-wire.mjs';
 import { feed, link } from './feeds.mjs';
 
 // @relation(RF-SW-REC-003, scope=range_start, role=Implementation)
@@ -12,47 +12,69 @@ export function publicAddress(address) {
   const ip=ipaddr.process(address);
   return ip.range()==='unicast' && (ip.kind()==='ipv4' || (ip.parts[0] & 0xe000)===0x2000);
 }
-function request(url,headers,addr,signal) {
+function stream(url,headers,addr,signal) {
   return new Promise((resolve,reject)=>{
     const client=url.protocol==='https:' ? https : http;
-    // Keep the original host for Host, SNI and certificate checks. Pin lookup
-    // to the checked address and disallow a pooled connection or proxy.
+    // Keep Host, SNI and certificate checks on the original host, but connect
+    // to the checked address without a pool or proxy.
     const req=client.get(url,{agent:false,signal,headers,family:addr.family,autoSelectFamily:false,
       lookup:(_host,_options,cb)=>cb(null,addr.address,addr.family)},res=>{
-      const status=res.statusCode, chunks=[];
-      if (status!==200 || res.headers['content-encoding'] && res.headers['content-encoding']!=='identity') {
-        res.destroy();
-        return resolve({status,headers:res.headers});
-      }
-      let size=0;
-      res.on('error',reject);
-      res.on('data',chunk=>{
-        size+=chunk.length;
-        if (size>4194304) res.destroy(new Error('Oversize response'));
-        else chunks.push(chunk);
-      });
-      res.on('end',()=>resolve({status,headers:res.headers,bytes:Buffer.concat(chunks)}));
+      // The caller may reject headers before it starts consuming the body.
+      res.on('error',()=>{});
+      resolve({status:res.statusCode,headers:res.headers,body:res});
     });
     req.on('error',reject);
+    req.setTimeout(20000,()=>req.destroy(new Error('Publisher response idle')));
   });
 }
-export async function download(input,headers={},resolve=lookup,get=request) {
+export function untilAbort(signal,action,dispose) {
+  signal.throwIfAborted();
+  return new Promise((resolve,reject)=>{
+    const abort=()=>reject(signal.reason);
+    signal.addEventListener('abort',abort,{once:true});
+    Promise.resolve().then(()=>{signal.throwIfAborted(); return action();}).then(result=>{
+      if (signal.aborted) dispose?.(result);
+      else resolve(result);
+    }).catch(reject).finally(()=>signal.removeEventListener('abort',abort));
+  });
+}
+// A header selector (audio) scopes Range and If-Range to one effective URL.
+// Plain header objects (feeds) retain validators only on same-origin redirects.
+export async function publicRequest(input,headers,{resolve=lookup,get=stream,signal=AbortSignal.timeout(10000)}={}) {
   let target=link(input);
-  const signal=AbortSignal.timeout(10000);
   for (let i=0;i<=4;i++) {
     demand(target);
     const url=new URL(target), host=url.hostname.replace(/^\[|\]$/g,'');
     const family=isIP(host);
-    const addresses=family ? [{address:host,family}] : await Promise.race([
-      resolve(host,{all:true}),new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(signal.reason),{once:true}))]);
-    demand(addresses.length && addresses.every(a=>publicAddress(a.address)));
+    const addresses=family ? [{address:host,family}] : await untilAbort(signal,()=>resolve(host,{all:true}));
+    demand(addresses.length && addresses.every(a=>isIP(a.address)===a.family && publicAddress(a.address)));
     const addr=addresses.find(a=>a.family===4) || addresses[0];
-    const result=await get(url,{'User-Agent':'refAInery-REC/1','Accept-Encoding':'identity',...headers},addr,signal);
+    const selected=typeof headers==='function' ? headers(target) : headers;
+    const result=await untilAbort(signal,()=>get(url,
+      {'User-Agent':'refAInery-REC/1','Accept-Encoding':'identity',...selected},addr,signal),r=>r.body?.destroy?.());
     if (![301,302,303,307,308].includes(result.status)) return {...result,url:target};
+    result.body?.destroy?.();
     target=link(result.headers.location,url);
-    if (target && new URL(target).origin!==url.origin) headers={};
+    if (typeof headers!=='function' && target && new URL(target).origin!==url.origin) headers={};
   }
-  throw new Error('Redirect limit');
+  demand(false);
+}
+export async function download(input,headers={},resolve,get) {
+  const signal=AbortSignal.timeout(10000);
+  const result=await publicRequest(input,headers,{resolve,get,signal});
+  const {body,...response}=result;
+  try {
+    const encoding=response.headers['content-encoding'];
+    if (!body || response.status!==200 || encoding && encoding!=='identity') return response;
+    const chunks=[];
+    let size=0;
+    for await (const chunk of body) {
+      size+=chunk.length;
+      demand(size<=4194304);
+      chunks.push(chunk);
+    }
+    return {...response,bytes:Buffer.concat(chunks)};
+  } finally { body?.destroy?.(); }
 }
 export async function collect(db,now=Date.now(),load=download) {
   const queue=db.due(now);
