@@ -83,6 +83,48 @@ entries = list(extractor()._entries(tab, 'test', {}, None, None))
 assert len(entries) == 2 and entries[0]['set_video_id'] == 'native-1'
 assert entries[1].get('id') is None and entries[1]['availability'] == 'unavailable'
 assert list(extractor()._entries(initial([]), 'test', {}, None, None)) == []
+def with_outer_cursor(rows, playlist_id='PLsynthetic'):
+    tab = initial(rows)
+    sections = tab['content']['sectionListRenderer']['contents']
+    sections[0]['itemSectionRenderer']['contents'][0]['playlistVideoListRenderer']['playlistId'] = playlist_id
+    sections.append(continuation('outer'))
+    return tab
+
+
+# An unrelated section cursor must neither compete with nor extend the video list.
+for more in (True, False):
+    rows = [raw_video('aaaaaaaaaaa')]
+    if more:
+        rows.append(continuation('videos'))
+        responses.append(append([raw_video('bbbbbbbbbbb')]))
+    scoped_tab = with_outer_cursor(rows)
+    videos = list(extractor()._entries(scoped_tab, 'PLsynthetic', {}, None, None))
+    assert [x['id'] for x in videos] == (['aaaaaaaaaaa', 'bbbbbbbbbbb'] if more else ['aaaaaaaaaaa'])
+    assert not responses and len(scoped_tab['content']['sectionListRenderer']['contents']) == 2
+
+for ambiguous in [with_outer_cursor([continuation('one'), continuation('two')]),
+                  with_outer_cursor([continuation('videos')], 'PLdifferent')]:
+    try:
+        list(extractor()._entries(ambiguous, 'PLsynthetic', {}, None, None))
+    except ExtractorError:
+        pass
+    else:
+        raise AssertionError('accepted ambiguous playlist cursors')
+
+
+def notice(text):
+    item = {'messageRenderer': {'text': {'simpleText': text}, 'trackingParams': 'synthetic'}}
+    return {'content': {'sectionListRenderer': {'contents': [{'itemSectionRenderer': {'contents': [item]}}]}}}
+
+
+assert list(extractor()._entries(notice('No videos in this playlist yet'), 'WL', {}, None, None)) == []
+try:
+    list(extractor()._entries(notice('No videos in this playlist yet; please retry'), 'WL', {}, None, None))
+except ExtractorError:
+    pass
+else:
+    raise AssertionError('unexpected notice accepted as an empty playlist')
+
 index = {'content': {'richGridRenderer': {'contents': [
     {'richItemRenderer': {'content': {'lockupViewModel': {
         'contentType': 'LOCKUP_CONTENT_TYPE_PLAYLIST', 'contentId': 'PLsaved0000000000',

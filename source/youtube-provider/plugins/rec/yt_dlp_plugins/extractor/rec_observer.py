@@ -42,7 +42,7 @@ COLLECTIONS = {
     'playlistVideoListContinuation': 'contents', 'gridContinuation': 'items',
 }
 LEAVES = {'playlistVideoRenderer', 'playlistPanelVideoRenderer', 'gridPlaylistRenderer', 'playlistRenderer', 'lockupViewModel'}
-EMPTY_NOTICE = re.compile(r'(?:no (?:videos|playlists)(?: yet)?|this playlist has no videos|you have no playlists)[.!]?', re.I)
+EMPTY_NOTICE = re.compile(r'(?:no (?:videos|playlists)(?: yet)?|no videos in this playlist yet|this playlist has no videos|you have no playlists)[.!]?', re.I)
 CURSORS = {'continuationItemRenderer', 'continuationItemViewModel'}
 
 
@@ -94,8 +94,24 @@ class RecTabIE(YoutubeTabIE, plugin_name='rec-observer'):
             raise unconfirmed()
         return tokens, rows
 
-    def _entries(self, tab, *args, **kwargs):
+    def _entries(self, tab, item_id, *args, **kwargs):
         content = tab.get('content', {})
+        # A playlist can have a second cursor for the surrounding page. Scope
+        # both the evidence walk and yt-dlp's fallback pagination to the named
+        # video list only. Never discard a cursor inside that list or a feed.
+        section = content.get('sectionListRenderer')
+        sections = section.get('contents') if isinstance(section, dict) else None
+        if (isinstance(sections, list) and len(sections) == 2 and isinstance(sections[1], dict)
+                and sections[1].keys() == {'continuationItemRenderer'}
+                and isinstance(sections[0], dict) and sections[0].keys() == {'itemSectionRenderer'}):
+            items = traverse_obj(sections[0], ('itemSectionRenderer', 'contents', {list}))
+            if (items and len(items) == 1 and isinstance(items[0], dict)
+                    and items[0].keys() == {'playlistVideoListRenderer'}):
+                playlist_id = traverse_obj(items[0], ('playlistVideoListRenderer', 'playlistId', {str}))
+                if not playlist_id or playlist_id != item_id:
+                    raise unconfirmed()
+                content = {**content, 'sectionListRenderer': {**section, 'contents': sections[:1]}}
+                tab = {**tab, 'content': content}
         initial = {key: content[key] for key in ('sectionListRenderer', 'richGridRenderer') if key in content}
         if len(initial) != 1:
             raise unconfirmed()
@@ -103,7 +119,7 @@ class RecTabIE(YoutubeTabIE, plugin_name='rec-observer'):
         self._rec_seen = set()
         count = 0
         try:
-            for item in super()._entries(tab, *args, **kwargs):
+            for item in super()._entries(tab, item_id, *args, **kwargs):
                 count += 1
                 yield item
             if self._rec_cursors or count != self._rec_rows:
