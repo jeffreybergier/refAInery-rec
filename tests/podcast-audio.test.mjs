@@ -34,7 +34,7 @@ async function fixture(t,get,options={},record={}) {
   const root=await mkdtemp(join(tmpdir(),'rec-podcast-audio-'));
   t.after(()=>rm(root,{recursive:true,force:true}));
   const entries=new Map([[id,{id,ref,url:'https://audio.example/ep',mime:'audio/wav',bytes:124,
-    eligible:true,active:true,expiresAt:0,...record}]]);
+    eligible:true,active:true,expiresAt:0,generation:0,...record}]]);
   const db={podcastAudio:id=>entries.get(id),*podcastCandidates(){
     for(const item of entries.values()) if(item.eligible) yield item;
   }};
@@ -210,6 +210,22 @@ test('startup reconciles missed expiry and prunes orphaned partials before servi
   await restarted.step();
   assert.deepEqual(await readdir(f.root),[]);
   assert.equal(calls,1);
+});
+
+test('recovery discards a pre-removal copy even if the re-added episode is now eligible',async t=>{
+  let calls=0;
+  const f=await fixture(t,()=>{calls++;return response(wav());});
+  await f.audio.step(); await f.ready(); await f.audio.close();
+  assert.equal((await readdir(f.root)).length,1);
+  f.item.generation=1; // Removal and re-add committed before the audio lane could sweep.
+  const restarted=f.open(); t.after(()=>restarted.close());
+  assert.deepEqual(await restarted.request('rec.audio',args),pending);
+  assert.deepEqual(await readdir(f.root),[]);
+  await restarted.step(); await f.ready('rec.audio',args,restarted);
+  await restarted.close();
+  const again=f.open(); t.after(()=>again.close());
+  assert.equal((await again.request('rec.audio',args)).version,hash(wav()));
+  assert.equal(calls,2);
 });
 
 test('retired representation stays pinned but cannot be served, and stale release works',async t=>{

@@ -2,7 +2,7 @@
 
 REC collects public RSS and Atom items for one reader. News and Podcasts share one library and read state. Reading on one device updates the others, even if one was offline. REC has no client-facing port. HELM on iOS and in the browser talks only to NOC.
 
-See the sibling [capability map](../refAInery-spec/requirements/rec-capability-map.md) and [acceptance criteria](../refAInery-spec/requirements/rec-rss.sdoc). They extend RF-SYS-053 for news without claiming video support.
+See the sibling [capability map](../refAInery-spec/requirements/rec-capability-map.md), [News acceptance criteria](../refAInery-spec/requirements/rec-rss.sdoc) and [Podcasts V1 specification](../refAInery-spec/requirements/rec-podcasts.sdoc).
 
 ## Configuration contract
 
@@ -22,7 +22,14 @@ Under `REFAINERY_CONFIG_DIR`, `rec/subscriptions.opml` configures News and optio
 
 Keep personal settings in the private, chezmoi-managed `rec/settings.json` outside this checkout. Subscription exports and module credentials stay in separate local files, excluded from both source control and chezmoi. The server keeps text and reading history in the private refAInery state directory when feeds rotate or subscriptions change. Client caches are bounded, credential-scoped and replaceable; unsent intentions are not cache entries.
 
-When a feed first joins either collection, the next successful check (including a validated `304`) initializes the known backlog as read in both views. Initialization neither records listening nor schedules backlog downloads. Later arrivals start unread, even if their publication date is older. Audio is eligible automatically only for playable unread items with an active Podcasts placement. A normal read or completion sets expiry at REC commit plus 24 hours; marking unread cancels it. Unsubscribing from Podcasts stops automatic work, even if the feed stays active in News.
+When a feed joins or rejoins either collection, the next successful check (including a validated `304`) initializes the known backlog as read in both views. Initialization neither records listening nor schedules backlog downloads. Later arrivals start unread, even if their publication date is older. On upgrade, REC clears existing feed validators once so legacy News items can gain enclosure metadata even when the publisher has not edited the feed. This refresh respects backoff and does not reinitialize News or rewrite receipts.
+
+### Podcast audio lifetime and replay
+
+- Enclosures do not subscribe a source to Podcasts. A source that has only ever been in News can still show text and enclosure metadata, but neither automatic acquisition nor explicit Play fetches its audio enclosure.
+- REC automatically acquires validated audio only for playable, unread items with an active Podcasts placement. Copies live in the private state directory under `rec/podcasts/`, not in SQLite. A read transition from either view (including completion or bulk read) gives existing audio on an active show 24 hours from REC commit; it does not start a new automatic transfer. Marking unread cancels the deadline. Repeated reads and receipt retries do not extend it.
+- Removing the last Podcasts placement ends that retention immediately, even if News keeps polling the feed. REC drops unpinned copies and incomplete work, and re-adding the show does not revive the old retention period or let a late transfer publish. Notes, read state, listening history and receipts remain.
+- Use **Play** in HELM to replay podcast history after expiry or unsubscribe. REC can reacquire a still-available enclosure for a source previously subscribed to Podcasts; it does not change read state, listening progress or the expiry deadline merely by serving bytes. An in-use copy can remain pinned for playback after expiry or removal, then is removed on release or after the idle session timeout unless it is still eligible for normal retention. Only REC contacts audio publishers.
 
 ## Run the module
 
@@ -37,7 +44,7 @@ Under the configuration root, create `rec/` mode 0700 and a private `module.key`
 
 On the workstation the user service is `refainery-rec.service`. Replace either OPML file atomically with an owned UTF-8 file, not a symlink or group/world-writable file. Both are checked between collection rounds; `systemctl --user reload refainery-rec.service` requests an immediate recheck. Open **HELM → REC**. The factory reading room receives library changes automatically. HELM cannot ask REC to fetch feeds, even through global Sync Now.
 
-In `rec/settings.json`, set `refreshIntervalMinutes` to an integer from 1 through 1440 (default 15). Edit the source, preview the diff and apply this target. REC reloads the file between collection rounds or on SIGHUP. A change reschedules successful feeds from their last success, not from the edit time. Failures retain their independent backoff and Retry-After deadlines. Missing or invalid settings retain the last valid interval across restarts. Keep `module.key` and `subscriptions.opml` out of Git.
+In `rec/settings.json`, set `refreshIntervalMinutes` to an integer from 1 through 1440 (default 15). Edit the source, preview the diff and apply this target. REC reloads the file between collection rounds or on SIGHUP. A change reschedules successful feeds from their last success, not from the edit time. Failures retain their independent backoff and Retry-After deadlines. Missing or invalid settings retain the last valid interval across restarts. Keep `module.key`, `subscriptions.opml` and `podcasts.opml` out of Git.
 
 Publishers must supply UTF-8 RSS/Atom; feed responses are limited to 4 MiB. REC uses the first usable supplied full content or summary. It never fetches an article page or an external Atom content source. Titles and previews are plain text. Item identity is scoped by subscription URL and uses publisher ID, then link, then the historical title/date fallback (including the old body fingerprint if untitled). Updating a conversion does not change that identity; a publisher changing the inputs of a fallback fingerprint still can.
 
@@ -49,7 +56,7 @@ The server retains text versions and receipts; monitor disk space and back up SQ
 
 Item rows include enclosure metadata (`audioRef`, `audioMime`, `audioBytes`, `durationMs`, `artwork`, `season`, `episode`) and state (`readAt`, `expiresAt`, `eligible`, `positionMs`, `listenedAt`, `completedAt`, `queueIndex`). Times and positions use integer milliseconds; `queueIndex` starts at one. Blank strings or zero represent absent references or numbers. Publisher audio URLs remain private; scoped artwork is served by `rec.media` using `id` and `asset` without the document selector.
 
-NOC's `POST /api/rec/podcast` maps to `rec.podcast`, which takes `operationId`, `id` and an `action`: `checkpoint` accepts `positionMs`; `complete` clears the resume position, removes the queue entry and sets read; `enqueue` and `remove` accept the displayed `queueVersion`; `move` also takes `beforeId` (empty for the end). Only a changed order advances the version. Stale edits conflict. Matching retries and `rec.receipt` return the original `{accepted:true,id,operationId,action,cursor,queueVersion}` acknowledgment. `rec.audio` and explicit `rec.play` work through NOC over the module connection, never through a REC listener or a direct client request to the publisher.
+NOC's `POST /api/rec/podcast` maps to `rec.podcast`, which takes `operationId`, `id` and an `action`: `checkpoint` accepts `positionMs`; `complete` clears the resume position, removes the queue entry and sets read; `enqueue` and `remove` accept the displayed `queueVersion`; `move` also takes `beforeId` (empty for the end). Only a changed order advances the version. Stale edits conflict. Matching retries and `rec.receipt` return the original `{accepted:true,id,operationId,action,cursor,queueVersion}` acknowledgment. `rec.audio` reads normally retained chunks or reports pending/unavailable; it never starts an on-demand acquisition. Explicit `rec.play` can start one, and uses a playback `session` to pin bytes until release (`{id,ref,session,release:true}`) or idle cleanup. Both use scoped item and enclosure references through NOC over the module connection, never a REC listener or a direct client request to the publisher.
 
 ## YouTube media integration
 
@@ -69,7 +76,17 @@ The provider checks `rec/youtube.cookies.txt` under the private configuration ro
 - Use the existing NOC v2 module protocol and HELM shared C interfaces. Keep transport outside parsing and storage. Persist an explicit desired state, e.g. `{ operationId, id, read: true }`, never a toggle. Validate exact identifiers, types and bounds before writing. Keep the receipt, state and change atomic.
 - Preserve authentication and readable data on failure. Never commit personal settings, OPML, credentials, runtime databases or replicas.
 
-Run `npm ci`, `npm run check`, and `npm test` here for standalone checks. Node 22.19+ loads the erasable `.mts` policy modules directly; `npm run check` type-checks them without emitting build artifacts. The HTML parser, conversion and Markdown serializer packages are exact-pinned in `package.json` and the lockfile. Run `npm run test:documents` with the sibling SPEC worktree for the shared byte, conversion, migration and hostile fixtures. For integration, use sibling `refAInery-noc`, `refAInery-helm` and `refAInery-mess` checkouts with their dependencies installed. Run these commands from their common parent:
+Run `npm ci`, `npm run check`, and `npm test` here for standalone checks. Node 22.19+ loads the erasable `.mts` policy modules directly; `npm run check` type-checks them without emitting build artifacts. The HTML parser, conversion and Markdown serializer packages are exact-pinned in `package.json` and the lockfile. Run `npm run test:documents` with the sibling SPEC worktree for the shared byte, conversion, migration and hostile fixtures.
+
+To run just the REC podcast regressions from this checkout:
+
+```sh
+node --test tests/podcast-library.test.mjs tests/podcast-audio.test.mjs tests/service.test.mjs
+```
+
+These use disposable SQLite state, a synthetic audio publisher and an isolated REC module peer. They cover News-only denial, unsubscribe and replay, receipt recovery, migration and conditional polling, exact expiry, and stale transfers and cached bytes after removal/re-add. They do not require a deployed service or real feeds.
+
+For cross-repo integration, use sibling `refAInery-noc`, `refAInery-helm` and `refAInery-mess` checkouts with their dependencies installed. Run these commands from their common parent:
 
 ```sh
 node --test refAInery-rec/tests/integration.mjs refAInery-rec/tests/document-rpc.mjs

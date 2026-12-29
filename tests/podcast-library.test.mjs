@@ -183,7 +183,7 @@ test('bulk News and podcast folders share transitions; repeated reads do not ext
   fx.poll(); fx.poll('one','two');
   const [one,two]=ids('one','two');
   assert.deepEqual(new Set([...db.podcastCandidates()].map(r=>r.id)),new Set([one,two]));
-  assert.deepEqual(db.podcastAudio(one),{id:one,ref:row(db,'one').audioRef,url:'https://publisher.invalid/one.mp3?private=fixture',
+  assert.partialDeepStrictEqual(db.podcastAudio(one),{id:one,ref:row(db,'one').audioRef,url:'https://publisher.invalid/one.mp3?private=fixture',
     mime:'audio/mpeg',bytes:1234,eligible:true,expiresAt:0,active:true});
   assert.doesNotMatch(JSON.stringify(db.sync()),/private=fixture/);
   const bulk=(operationId,scope)=>db.read({operationId,scope,cursor:db.sync().cursor,read:true});
@@ -205,20 +205,75 @@ test('bulk News and podcast folders share transitions; repeated reads do not ext
   assert.deepEqual([...db.podcastCandidates()],[]);
 });
 
-// @relation(RF-SWT-REC-POD-002, scope=line, role=Test)
-test('real Library and audio lane enforce shared read lifetime at the exact deadline',{timeout:5000},async t=>{
-  const fx=fixture(t); let {db}=fx, now=1000, requests=0, audio;
+function wavFixture(fx) {
   const root=join(fx.file,'..','audio'); mkdirSync(root,{mode:0o700});
   const bytes=Buffer.alloc(124); // Silent test-only PCM.
   bytes.write('RIFF',0); bytes.writeUInt32LE(116,4); bytes.write('WAVEfmt ',8); bytes.writeUInt32LE(16,16);
   bytes.writeUInt16LE(1,20); bytes.writeUInt16LE(1,22); bytes.writeUInt32LE(8000,24); bytes.writeUInt32LE(8000,28);
   bytes.writeUInt16LE(1,32); bytes.writeUInt16LE(8,34); bytes.write('data',36); bytes.writeUInt32LE(80,40);
-  const open=()=>createPodcastAudio(db,{root,now:()=>now,statfs:async()=>({bavail:1000000,bsize:4096}),
-    resolve:async()=>[{address:'1.1.1.1',family:4}],get:async()=>{
-      requests++;
-      return {status:200,headers:{'content-type':'audio/wav','content-length':'124'},body:[bytes]};
-    }});
   const snapshot=names=>feed(xml(...names).replaceAll('audio/mpeg','audio/wav').replaceAll('1234','124'),url);
+  return {root,bytes,snapshot,response:{status:200,headers:{'content-type':'audio/wav','content-length':'124'},body:[bytes]},
+    transport:{statfs:async()=>({bavail:1000000,bsize:4096}),resolve:async()=>[{address:'1.1.1.1',family:4}]}};
+}
+
+async function playChunk(audio,method,params) {
+  for (let i=0;i<200;i++) {
+    const result=await audio.request(method,params);
+    if (!result.pending) return result;
+    await delay(5);
+  }
+  assert.fail('Audio operation did not settle');
+}
+
+// @relation(RF-SWT-REC-POD-001, RF-SWT-REC-POD-002, scope=line, role=Test)
+test('playable News-only items cannot acquire audio; unsubscribed podcast history can replay',{timeout:5000},async t=>{
+  const fx=fixture(t), {db}=fx, {root,bytes,snapshot,response,transport}=wavFixture(fx);
+  let requests=0, lookups=0;
+  const audio=createPodcastAudio(db,{root,...transport,resolve:(...args)=>{lookups++;return transport.resolve(...args);},
+    get:()=>{requests++;return response;}});
+  const [id]=ids('episode'), session='replay-fixture';
+  try {
+    db.configure(opml()); db.receive(source,snapshot([]),{},1000);
+    db.receive(source,snapshot(['episode']),{},1001);
+    const episode=db.item(id), ref=episode.audioRef, args={id,ref,offset:0,length:124,version:''};
+    assert.ok(ref); assert.equal(episode.audioMime,'audio/wav'); assert.equal(episode.read,false);
+    assert.equal(state(db).podcastKnown,false);
+    await audio.step();
+    await assert.rejects(audio.request('rec.audio',args),{status:404});
+    await assert.rejects(audio.request('rec.play',{...args,session}),{status:404});
+    assert.equal(db.podcastAudio(id),null);
+    assert.deepEqual([...db.podcastCandidates()],[]);
+    assert.equal(lookups,0); assert.equal(requests,0);
+    assert.deepEqual(readdirSync(root),[]);
+    assert.throws(()=>db.podcast({id,operationId:'denied-checkpoint',action:'checkpoint',positionMs:1}),{status:404});
+    assert.throws(()=>db.receipt('denied-checkpoint'),{status:404});
+    assert.deepEqual(db.item(id),episode);
+
+    db.configure(opml(),'podcast'); db.receive(source,snapshot(['episode']),{},1002);
+    const checkpoint={id,operationId:'valid-checkpoint',action:'checkpoint',positionMs:5};
+    const ack=db.podcast(checkpoint);
+    db.configure(empty,'podcast');
+    const history=db.item(id), cursor=db.cursor();
+    assert.equal(history.read,true); assert.equal(history.expiresAt,0);
+    await audio.step();
+    assert.equal(requests,0);
+    await assert.rejects(audio.request('rec.audio',args),{status:404});
+    const play=await playChunk(audio,'rec.play',{...args,session});
+    assert.deepEqual(Buffer.from(play.data,'base64'),bytes);
+    assert.equal(requests,1);
+    await audio.request('rec.play',{id,ref,session,release:true});
+    assert.deepEqual(readdirSync(root),[]);
+    assert.deepEqual(db.item(id),history); assert.equal(db.cursor(),cursor);
+    assert.deepEqual(db.receipt(checkpoint.operationId),ack);
+    assert.deepEqual(db.podcast(checkpoint),ack);
+  } finally { await audio.close(); }
+});
+
+// @relation(RF-SWT-REC-POD-002, scope=line, role=Test)
+test('real Library and audio lane enforce shared read lifetime at the exact deadline',{timeout:5000},async t=>{
+  const fx=fixture(t); let {db}=fx, now=1000, requests=0, audio;
+  const {root,bytes,snapshot,response,transport}=wavFixture(fx);
+  const open=()=>createPodcastAudio(db,{root,now:()=>now,...transport,get:()=>{requests++;return response;}});
   try {
     db.configure(opml()); db.configure(opml(),'podcast');
     db.receive(source,snapshot(['archive']),{},now);
@@ -227,13 +282,7 @@ test('real Library and audio lane enforce shared read lifetime at the exact dead
     const [id]=ids('new'), ref=db.item(id).audioRef;
     const args={id,ref,offset:0,length:124,version:''};
     await audio.step();
-    let result;
-    for (let i=0;i<200;i++) {
-      result=await audio.request('rec.audio',args);
-      if (!result.pending) break;
-      await delay(5);
-    }
-    assert.deepEqual(Buffer.from(result.data,'base64'),bytes);
+    assert.deepEqual(Buffer.from((await playChunk(audio,'rec.audio',args)).data,'base64'),bytes);
     db.read({operationId:'news-wav-read',read:true,scope:state(db).folders[0].id,cursor:db.cursor()});
     await audio.close(); db=fx.reopen(); audio=open();
     now+=day-1; fx.clock(now);
@@ -244,6 +293,79 @@ test('real Library and audio lane enforce shared read lifetime at the exact dead
     assert.equal(db.item(id).read,true); assert.equal(db.item(id).positionMs,0);
     assert.equal(db.bodies([db.item(id).ref]).bodies[0].body,'notes');
   } finally { await audio?.close(); }
+});
+
+// @relation(RF-SWT-REC-POD-002, scope=line, role=Test)
+test('removing Podcasts ends retention even when News remains and the show is re-added',async t=>{
+  const fx=fixture(t), {db}=fx, {root,snapshot,response,transport}=wavFixture(fx);
+  const audio=createPodcastAudio(db,{root,...transport,now:()=>1000,get:()=>response});
+  try {
+    db.configure(opml()); db.configure(opml(),'podcast');
+    db.receive(source,snapshot([]),{},1000);
+    db.receive(source,snapshot(['episode']),{},1000);
+    const [id,other]=ids('episode','news-read'), ref=db.item(id).audioRef, session='pinned-history';
+    const args={id,ref,offset:0,length:124,version:''};
+    await audio.step(); await playChunk(audio,'rec.play',{...args,session});
+    const read={id,operationId:'read-retained',read:true};
+    const ack=db.read(read);
+    assert.equal(db.item(id).expiresAt,1000+day);
+    db.configure(empty,'podcast');
+    db.receive(source,snapshot(['news-read']),{},1000);
+    db.read({id:other,operationId:'read-in-news',read:true});
+    db.configure(opml(),'podcast');
+    db.receive(source,null,{},1000);
+    await assert.rejects(audio.request('rec.audio',args),{status:404});
+    assert.equal(db.item(id).expiresAt,0); assert.equal(db.item(other).expiresAt,0);
+    assert.equal(db.item(id).readAt,1000); assert.deepEqual(db.read(read),ack);
+    assert.ok((await audio.request('rec.play',{...args,session})).data,'in-use history stays playable');
+    await audio.request('rec.play',{id,ref,session,release:true});
+    await audio.step();
+    assert.deepEqual(readdirSync(root),[]);
+  } finally { await audio.close(); }
+});
+
+// @relation(RF-SWT-REC-POD-002, scope=line, role=Test)
+test('adding a Podcast placement cannot inherit a read deadline written by older REC in News',t=>{
+  const fx=fixture(t), {db}=fx;
+  db.configure(opml()); fx.poll(); fx.poll('news-audio');
+  const [id]=ids('news-audio');
+  const intent={id,operationId:'legacy-news-read',read:true}, receipt=db.read(intent);
+  // The previous REC assigned a media deadline to every read, even in News.
+  db.atomic(()=>db.put({...db.item(id),expiresAt:1000+day}));
+  db.configure(opml(),'podcast');
+  db.receive(source,null,{},1000);
+  assert.equal(db.item(id).readAt,1000);
+  assert.equal(db.podcastAudio(id).expiresAt,0);
+  assert.equal(db.item(id).eligible,false);
+  assert.deepEqual(db.read(intent),receipt);
+});
+
+// @relation(RF-SWT-REC-POD-002, scope=line, role=Test)
+test('an automatic transfer cannot publish across removal and re-add with the same enclosure',{timeout:5000},async t=>{
+  const fx=fixture(t), {db}=fx, {root,bytes,snapshot,response,transport}=wavFixture(fx);
+  const started=Promise.withResolvers(), finish=Promise.withResolvers();
+  const replacement=Buffer.from(bytes); replacement[50]=128;
+  let calls=0;
+  const audio=createPodcastAudio(db,{root,...transport,get:()=>++calls===1 ? {...response,body:(async function*(){
+    yield bytes.subarray(0,55); started.resolve(); yield await finish.promise;
+  })()} : {...response,body:[replacement]}});
+  try {
+    db.configure(opml(),'podcast'); db.receive(source,snapshot([]),{},1000);
+    db.receive(source,snapshot(['episode']),{},1000);
+    const [id]=ids('episode'), ref=db.item(id).audioRef, args={id,ref,offset:0,length:124,version:''};
+    await audio.step(); await started.promise;
+    db.configure(empty,'podcast'); db.configure(opml(),'podcast');
+    db.receive(source,null,{},1000);
+    assert.equal(db.item(id).eligible,false);
+    db.read({id,operationId:'unread-after-resubscribe',read:false});
+    assert.equal(db.item(id).eligible,true); assert.equal(db.item(id).audioRef,ref);
+    finish.resolve(bytes.subarray(55));
+    for (let i=0;i<200 && readdirSync(root).some(name=>name.endsWith('.part'));i++) await delay(5);
+    assert.deepEqual(readdirSync(root),[],'the superseded transfer must not install a copy');
+    await audio.step();
+    assert.deepEqual(Buffer.from((await playChunk(audio,'rec.audio',args)).data,'base64'),replacement);
+    assert.equal(calls,2);
+  } finally { finish.resolve(); await audio.close(); }
 });
 
 // @relation(RF-SWT-HELM-POD-001, scope=line, role=Test)
@@ -285,31 +407,52 @@ test('versioned Up Next, backward seek, completion and lost acknowledgement acro
 });
 
 // @relation(RF-SWT-REC-POD-001, scope=line, role=Test)
-test('legacy News membership upgrade preserves unread and receipts without scheduling initialization',t=>{
-  const fx=fixture(t), raw=new DatabaseSync(join(fx.file,'..','legacy.sqlite'));
+test('legacy News with current document validators refreshes audio once without reinitializing News or receipts',async t=>{
+  const fx=fixture(t), path=join(fx.file,'..','legacy.sqlite'), raw=new DatabaseSync(path);
   raw.exec(`CREATE TABLE identity(epoch TEXT PRIMARY KEY);
     INSERT INTO identity VALUES('00000000-0000-0000-0000-000000000000');
     CREATE TABLE sources(id TEXT PRIMARY KEY,url TEXT,active INTEGER,due INTEGER,etag TEXT,modified TEXT,failures INTEGER DEFAULT 0);
     CREATE TABLE changes(seq INTEGER PRIMARY KEY,id TEXT,data TEXT);
     CREATE TABLE current(id TEXT PRIMARY KEY,seq INTEGER);
     CREATE TABLE receipts(op TEXT PRIMARY KEY,payload TEXT,result TEXT);`);
-  raw.prepare('INSERT INTO sources VALUES(?,?,1,5000,NULL,NULL,0)').run(source.id,url);
+  raw.exec('CREATE TABLE document_upgrades(profile TEXT PRIMARY KEY)');
+  raw.prepare('INSERT INTO document_upgrades VALUES(?)').run(episodes('legacy')[0].profile);
+  const staleEtag='"same-feed"', modified='Wed, 31 Dec 1969 00:00:00 GMT';
+  raw.prepare('INSERT INTO sources VALUES(?,?,1,5000,?,?,0)').run(source.id,url,staleEtag,modified);
+  const retryUrl='https://retry.invalid/feed', [retry]=subscriptions(opml().replaceAll(url,retryUrl));
+  raw.prepare('INSERT INTO sources VALUES(?,?,1,9000,?,?,2)').run(retry.id,retryUrl,staleEtag,modified);
   const [id]=ids('legacy');
   for (const row of [{type:'config',id:'config',status:'configured'},
     {type:'source',id:source.id,title:'News',active:true,folders:[],success:500,failed:false},
-    {type:'item',id,source:source.id,ref:'7'.repeat(64),read:false}]) {
+    {type:'item',id,source:source.id,ref:'7'.repeat(64),read:false},
+    {type:'source',id:retry.id,title:'Retry',active:true,folders:[],success:500,failed:true}]) {
     const {lastInsertRowid}=raw.prepare('INSERT INTO changes(id,data) VALUES(?,?)').run(row.id,JSON.stringify(row));
     raw.prepare('INSERT INTO current VALUES(?,?)').run(row.id,lastInsertRowid);
   }
   const receipt={operationId:'legacy-receipt',id,read:false,accepted:true,cursor:'00000000-0000-0000-0000-000000000000:3'};
   raw.prepare('INSERT INTO receipts VALUES(?,?,?)').run(receipt.operationId,JSON.stringify({operationId:receipt.operationId,id,read:false}),JSON.stringify(receipt));
   raw.close();
-  const db=new Library(join(fx.file,'..','legacy.sqlite')); t.after(()=>db.close());
+  let db=new Library(path); t.after(()=>db.close());
   assert.equal(state(db).newsKnown,true); assert.equal(state(db).podcastKnown,false);
   assert.equal(config(db).podcastStatus,'setup');
-  db.configure(opml()); assert.deepEqual(db.due(4999),[]);
-  db.receive(db.due(5000)[0],null,{},5000);
-  assert.equal(db.item(id).read,false); assert.equal(db.item(id).positionMs,0);
+  const checks=[];
+  const publisher=async (target,headers)=>{
+    checks.push([target,headers]);
+    return {url:target,status:headers['If-None-Match']===staleEtag ? 304 : 200,
+      headers:{etag:staleEtag,'last-modified':modified},bytes:Buffer.from(xml('legacy','new'))};
+  };
+  await collect(db,1000,publisher);
+  await collect(db,5000,publisher); // With stale validators the publisher would return 304 here.
+  assert.deepEqual(checks,[[url,{}]]);
+  assert.equal(db.item(id).audioMime,'audio/mpeg'); assert.ok(db.item(id).audioRef);
+  assert.equal(db.item(id).read,false); assert.equal(db.item(ids('new')[0]).read,false);
+  assert.equal(db.item(id).positionMs,0);
   assert.deepEqual(db.read({operationId:receipt.operationId,id,read:false}),receipt);
   assert.equal(db.sync(receipt.cursor).reset,false);
+  db.close(); db=new Library(path);
+  assert.deepEqual(db.due(8999),[]);
+  await collect(db,9000,publisher);
+  await collect(db,901000,publisher);
+  assert.deepEqual(checks,[[url,{}],[retryUrl,{}],[url,{'If-None-Match':staleEtag,'If-Modified-Since':modified}]]);
+  assert.equal(db.item(id).read,false);
 });

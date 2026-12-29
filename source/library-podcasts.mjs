@@ -14,8 +14,10 @@ export class PodcastState {
     // bodies and receipt payloads never use them as audio/asset sources.
     db.exec(`CREATE TABLE IF NOT EXISTS library_items(id TEXT PRIMARY KEY,source TEXT NOT NULL,
       read INTEGER NOT NULL,eligible INTEGER NOT NULL,audio_url TEXT NOT NULL,artwork_url TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS library_items_source ON library_items(source);
       CREATE INDEX IF NOT EXISTS library_items_unread ON library_items(source,id) WHERE read=0;
       CREATE INDEX IF NOT EXISTS library_items_eligible ON library_items(source,id) WHERE eligible=1;
+      CREATE TABLE IF NOT EXISTS podcast_lifetimes(source TEXT PRIMARY KEY,generation INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS podcast_queue(id TEXT PRIMARY KEY,ordinal INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS podcast_queue_order ON podcast_queue(ordinal);`);
     this.index=db.prepare(`INSERT INTO library_items VALUES(?,?,?,?,coalesce(?,''),coalesce(?,''))
@@ -23,8 +25,11 @@ export class PodcastState {
       audio_url=coalesce(?,audio_url),artwork_url=coalesce(?,artwork_url)`);
     this.unread=db.prepare(`SELECT data FROM library_items JOIN current USING(id) JOIN changes USING(seq)
       WHERE library_items.source=? AND library_items.read=0`);
-    this.eligible=db.prepare(`SELECT data FROM library_items JOIN current USING(id) JOIN changes USING(seq)
-      WHERE library_items.source=? AND library_items.eligible=1`);
+    this.retention=db.prepare(`SELECT data FROM library_items JOIN current USING(id) JOIN changes USING(seq)
+      WHERE library_items.source=? AND (library_items.eligible=1 OR json_extract(data,'$.expiresAt')>0)`);
+    this.advanceLifetime=db.prepare(`INSERT INTO podcast_lifetimes VALUES(?,1)
+      ON CONFLICT(source) DO UPDATE SET generation=generation+1`);
+    this.generation=db.prepare('SELECT generation FROM podcast_lifetimes WHERE source=?');
     this.pending=db.prepare('SELECT 1 FROM pending_memberships WHERE source=? AND collection=?');
     this.audioById=db.prepare(`SELECT data,audio_url FROM library_items JOIN current USING(id) JOIN changes USING(seq)
       WHERE library_items.id=? AND audio_url<>''`);
@@ -43,26 +48,37 @@ export class PodcastState {
   }
   readState(item,read,now,baseline=false) {
     if (item.read===read) return item;
-    return {...item,read,readAt:read ? now : 0,expiresAt:read && !baseline ? now+day : 0,
-      eligible:!read && !!item.audioRef && this.canAcquire(item.source)};
+    const active=!baseline && this.canAcquire(item.source);
+    return {...item,read,readAt:read ? now : 0,expiresAt:read && active ? now+day : 0,
+      eligible:!read && !!item.audioRef && active};
   }
   markSourceRead(source,now,baseline=false) {
     for (const {data} of this.unread.all(source)) this.lib.put(this.readState(JSON.parse(data),true,now,baseline));
   }
-  deactivate(source) {
-    for (const {data} of this.eligible.all(source)) this.lib.put({...JSON.parse(data),eligible:false});
+  resetLifetime(source) {
+    // Placement changes fence cached bytes and deadlines, even if the
+    // enclosure ref is unchanged or an older REC wrote the previous deadline.
+    this.advanceLifetime.run(source);
+    for (const {data} of this.retention.all(source)) this.lib.put({...JSON.parse(data),eligible:false,expiresAt:0});
   }
-  audio(row,active) {
-    const item=JSON.parse(row.data);
+  audio(row) {
+    const item=JSON.parse(row.data), source=this.lib.get(item.source);
+    // Detecting an enclosure does not grant publisher access. History retains
+    // explicit replay authorization after the last Podcasts placement is removed.
+    if (!source?.podcastKnown) return null;
     return {id:item.id,ref:item.audioRef,url:row.audio_url,mime:item.audioMime,bytes:item.audioBytes,
-      eligible:item.eligible,expiresAt:item.expiresAt,active:active ?? !!this.lib.get(item.source)?.podcastActive};
+      eligible:item.eligible,expiresAt:item.expiresAt,active:source.podcastActive,
+      generation:this.generation.get(item.source)?.generation ?? 0};
   }
   audioFor(id) {
     const row=identifier(id) && this.audioById.get(id);
     return row ? this.audio(row) : null;
   }
   *candidates() {
-    for (const row of this.auto.iterate()) yield this.audio(row,true);
+    for (const row of this.auto.iterate()) {
+      const record=this.audio(row);
+      if (record?.active) yield record;
+    }
   }
   // @relation(RF-SW-REC-013, RF-SW-REC-POD-002, scope=range_end)
 

@@ -96,10 +96,19 @@ test('isolated process dispatches podcast mutations, receipts and audio methods 
   writeFileSync(join(config,'module.key'),randomBytes(32).toString('hex'),{mode:0o600});
   const opml='<opml><body><outline xmlUrl="https://fixture.invalid/"/></body></opml>';
   const [source]=subscriptions(opml), [item]=feed('<feed><entry><id>fixture</id><title>Episode</title></entry></feed>',source.url);
+  const newsOpml=opml.replace('fixture.invalid','news.invalid'), [news]=subscriptions(newsOpml);
+  const [newsItem]=feed(`<rss><channel><item><guid>news-audio</guid><title>News audio</title>
+    <enclosure url="http://127.0.0.1/episode.wav" type="audio/wav" length="124"/>
+    </item></channel></rss>`,news.url); // No network even if the destination guard is reached.
   writeFileSync(join(config,'podcasts.opml'),opml);
+  writeFileSync(join(config,'subscriptions.opml'),newsOpml);
   const path=join(state,'library.sqlite'); writeFileSync(path,'',{mode:0o600});
   const db=new Library(path);
-  try {db.configure(opml,'podcast'); db.receive(source,[item],{},Date.now());} finally {db.close();}
+  try {
+    const now=Date.now();
+    db.configure(opml,'podcast'); db.receive(source,[item],{},now);
+    db.configure(newsOpml); db.receive(news,[],{},now); db.receive(news,[newsItem],{},now);
+  } finally {db.close();}
   const proc=spawn(process.execPath,['source/main.mjs'],{cwd:checkout,env:{
     REFAINERY_CONFIG_DIR:relative(checkout,join(root,'cfg')),
     REFAINERY_STATE_DIR:relative(checkout,join(root,'state')),
@@ -121,5 +130,17 @@ test('isolated process dispatches podcast mutations, receipts and audio methods 
   const ref='a'.repeat(64), session='fixture-session';
   assert.equal((await call('rec.audio',{id,ref,offset:0,length:1,version:''})).error.data.status,404);
   assert.deepEqual((await call('rec.play',{id,ref,session,release:true})).result,{id,ref,session,released:true});
+  const {result:{rows}}=await call('rec.sync',{});
+  const newsRow=rows.find(row=>row.id===newsItem.id);
+  assert.equal(newsRow.audioMime,'audio/wav'); assert.equal(newsRow.read,false);
+  assert.equal(rows.find(row=>row.id===news.id).podcastKnown,false);
+  const playable={id:newsItem.id,ref:newsRow.audioRef,offset:0,length:124,version:''};
+  assert.equal((await call('rec.audio',playable)).error.data.status,404);
+  const denied=await call('rec.play',{...playable,session});
+  assert.equal(denied.error?.data.status,404);
+  const deniedOp='wire-news-checkpoint';
+  assert.equal((await call('rec.podcast',{id:newsItem.id,operationId:deniedOp,action:'checkpoint',positionMs:5})).error.data.status,404);
+  assert.equal((await call('rec.receipt',{operationId:deniedOp})).error.data.status,404);
+  assert.deepEqual((await call('rec.receipt',{operationId})).result,ack);
   proc.kill();assert.deepEqual(await once(proc,'exit'),[0,null]);
 });
