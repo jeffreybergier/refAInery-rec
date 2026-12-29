@@ -80,7 +80,21 @@ function startRec(config, state, port, publisher, clock) {
   };
 }
 
-export async function startJourney({ archive = 0, wall = false, helmDirectory, signal } = {}) {
+async function contextAssets(dir) {
+  // NOC exposes HELM context and scoped requests only when a shell is loaded.
+  // The auth journey uses HTTP directly: no built HELM or synthetic module hub.
+  const shell = join(dir, 'context-shell');
+  await mkdir(shell, { mode: 0o700 });
+  for (const name of ['index.html', 'helm.js', 'boot.js', 'helm.css', 'helm.wasm',
+    'noc-storage.mjs', 'noc-worker.mjs', 'noc-protocol.mjs', 'media-bridge.mjs',
+    'media-http.mjs', 'media-player.mjs', 'media-storage.mjs']) {
+    await writeFile(join(shell, name), 'Podcast HTTP integration fixture', privateFile);
+  }
+  return shell;
+}
+
+export async function startJourney({ archive = 0, wall = false, helmDirectory, authTest = false, signal } = {}) {
+  assert.ok(!(authTest && helmDirectory), 'the auth journey does not serve a live HELM bundle');
   const { listenForFloor, listenForWeb, listenForWebListeners, createPatStore } = await withSiblingDeps(async () =>
     Object.assign({}, ...await Promise.all(['floor-hub.js', 'web.js', 'pats.js'].map(file => import(new URL(file, moduleURL))))));
   const dir = await mkdtemp(join(tmpdir(), 'podcast-journey-'));
@@ -131,9 +145,18 @@ export async function startJourney({ archive = 0, wall = false, helmDirectory, s
       return (await hub.callModule('rec', 'rec.sync', {})).result;
     });
 
-    const pats = createPatStore(() => [pat]);
+    const secondPat = authTest ? `rfn_${credential()}` : undefined;
+    let activePats = authTest ? [pat, secondPat] : [pat];
+    const pats = createPatStore(() => activePats);
     cleanup.push(() => pats.close());
     await pats.refresh();
+    const auth = authTest ? {
+      secondPat,
+      async revokeFirstPat() {
+        activePats = [secondPat];
+        await pats.refresh();
+      },
+    } : {};
     let tls, profile, ca;
     if (helmDirectory) {
       ca = join(dir, 'fixture-ca.pem');
@@ -145,7 +168,8 @@ export async function startJourney({ archive = 0, wall = false, helmDirectory, s
       profile = join(dir, 'noc.profile');
     }
     const online = { browser: true, ios: true };
-    const options = { hub, pats, port: 0, localPort: 0, helmDirectory };
+    const options = { hub, pats, port: 0, localPort: 0,
+      helmDirectory: authTest ? await contextAssets(dir) : helmDirectory };
     let localListener, protectedListener;
     if (helmDirectory) {
       const { syntheticHub } = await import('../../refAInery-helm/scripts/synthetic-hub.mjs');
@@ -194,7 +218,7 @@ export async function startJourney({ archive = 0, wall = false, helmDirectory, s
     const recFiles = () => readdir(audio);
     const hasRecCopy = async item => (await recFiles()).some(name => name.startsWith(`${item.id}.${item.audioRef}.`) && name.endsWith('.audio'));
     return {
-      dir, local, remote, pat, profile, ca, close, now, at, poll, recFiles, hasRecCopy,
+      dir, local, remote, pat, profile, ca, close, now, at, poll, recFiles, hasRecCopy, ...auth,
       recording: publisher.recording, audioRequests: publisher.audioRequests, feedReplies: publisher.feedReplies,
       async subscribe(collection, active = true) {
         assert.ok(Object.hasOwn(names, collection));

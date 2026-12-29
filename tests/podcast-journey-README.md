@@ -10,7 +10,8 @@ user's subscriptions, PATs, or services.
 
 ```sh
 node tests/podcast-journey.mjs
-# or: node --test tests/podcast-journey.mjs
+node --test tests/podcast-journey-auth.test.mjs  # also runs under npm test
+# or run both: node --test tests/podcast-journey.mjs tests/podcast-journey-auth.test.mjs
 ```
 
 The runner launches `source/main.mjs` in a private temporary state directory and
@@ -31,13 +32,21 @@ receipts go through production code. No publisher URL is used by a client.
   an offline backward checkpoint, stale queue rejection, ordered continuation,
   empty-queue stop, and preservation of the unavailable next item as unread.
 
+The separate HTTP auth journey uses the same real stack, an inert asset shell
+that enables `/api/context`, and two ephemeral PATs. It checks cache-scope
+identity and equal podcast access on both PATs and the dedicated loopback
+listener, rejection without side effects, independent revocation, receipt
+retries, and authorized historical replay. It does not start the live UI
+fixture or require a HELM build.
+
 The two projections are **Node clients**, not HELM. They have separate cursors,
 state and files; pause and natural-end events are synthetic, and their outboxes
 are in memory. These checks do not verify real decoding/playback, real HELM
 outbox or OPFS persistence, cross-module UI, iOS lock/background or Bluetooth.
 Record those results per target in the actual UI run. The StrictDoc source
-markers are in `tests/podcast-journey.mjs`; include that file in the sibling
-spec's explicit REC test inventory when publishing the trace report.
+markers are in `tests/podcast-journey.mjs` and `tests/podcast-journey-auth.test.mjs`;
+include both in the sibling spec's REC test inventory when publishing the trace
+report.
 
 ## Live UI fixture
 
