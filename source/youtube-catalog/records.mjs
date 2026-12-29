@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { VIDEO_THUMBNAIL } from '../youtube-provider/artwork.mjs';
 
 export function migrateRecords(db) {
   db.exec(`
@@ -48,6 +49,7 @@ function publication(value) {
 const artwork = (key) => typeof key === 'string' && /^[A-Za-z0-9_:.~-]{1,1024}$/.test(key) ? key : null;
 const artworkId = (kind, id, key) => key === null ? null : identity('artwork', kind, id, key);
 const readRecord = (row) => row ? JSON.parse(row.record) : null;
+const canShowArtwork = (availability) => availability === 'available' || availability === 'unknown';
 
 // @relation(RF-SW-MEDIA-REC-003, RF-SW-MEDIA-REC-005, RF-SW-MEDIA-REC-006, RF-SW-MEDIA-REC-008, scope=range_start, role=Implementation)
 function candidates(input, getVideo) {
@@ -80,8 +82,9 @@ function candidates(input, getVideo) {
       const prior = previous?.value ?? readRecord(stored);
       // Unknown is not an explicit change; later explicit observations win.
       const availability = item.availability === 'unknown' ? prior?.availability ?? 'unknown' : item.availability;
-      const art = availability === 'available' || availability === 'unknown'
-        ? artwork(item.artworkKey) ?? (previous ? previous.art : stored?.artwork_key ?? null) : null;
+      const priorArt = previous ? previous.art : stored?.artwork_key;
+      const art = canShowArtwork(availability)
+        ? artwork(item.artworkKey) ?? priorArt ?? (item.artworkKey == null ? VIDEO_THUMBNAIL : null) : null;
       videos.set(videoId, { key: item.videoKey, art, stored, value: { id: videoId,
         title: title ?? prior?.title ?? null, channel: text(item.channel) ?? prior?.channel ?? null,
         durationMs: validMs(item.durationMs) && item.durationMs > 0 ? item.durationMs : prior?.durationMs ?? null,
@@ -108,10 +111,29 @@ export function catalogRecords({ db, project }) {
   const putEntry = db.prepare(`INSERT INTO yt_entries VALUES (?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET record=excluded.record`);
   const playlistArt = db.prepare('SELECT artwork_key FROM yt_playlists WHERE artwork_id = ?');
-  const videoArt = db.prepare('SELECT artwork_key FROM yt_videos WHERE artwork_id = ?');
+  const videoArt = db.prepare('SELECT artwork_key, video_key FROM yt_videos WHERE artwork_id = ?');
+  const missingArt = db.prepare(`SELECT id, video_key, record FROM yt_videos
+    WHERE artwork_id IS NULL AND id > ? ORDER BY id LIMIT 128`);
 
   return {
     // @relation(RF-SW-MEDIA-REC-005, RF-SW-MEDIA-REC-007, scope=range_start, role=Implementation)
+    // Upgrade existing projections locally during recovery. No discovery,
+    // video acquisition, or thumbnail I/O is needed to issue an artwork ID.
+    backfillThumbnails() {
+      let after = '';
+      for (;;) {
+        const batch = missingArt.all(after);
+        if (!batch.length) return;
+        for (const row of batch) {
+          after = row.id;
+          const value = readRecord(row);
+          if (!canShowArtwork(value.availability) || !/^[A-Za-z0-9_-]{11}$/.test(row.video_key)) continue;
+          value.artworkId = artworkId('video', row.id, VIDEO_THUMBNAIL);
+          putVideo.run(row.id, row.video_key, value.artworkId, VIDEO_THUMBNAIL, JSON.stringify(value));
+          project('video', row.id, value);
+        }
+      }
+    },
     prepare: (input) => candidates(input, (id) => getVideo.get(id)),
     commit({ playlists, videos, entries }) {
       // Vacate old ordinals before inserting moves (including swaps). Only
@@ -160,6 +182,7 @@ export function catalogRecords({ db, project }) {
     artworkTarget(id) {
       if (typeof id !== 'string') return null;
       const video = videoArt.get(id);
+      if (video?.artwork_key === VIDEO_THUMBNAIL) return { kind: 'video', key: VIDEO_THUMBNAIL, videoKey: video.video_key };
       if (video) return { kind: 'video', key: video.artwork_key };
       const playlist = playlistArt.get(id);
       return playlist ? { kind: 'playlist', key: playlist.artwork_key } : null;

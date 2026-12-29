@@ -169,6 +169,27 @@ test('canonical collection kinds, A/B/A, placeholders and fixed snapshots surviv
 });
 
 // @relation(RF-SWT-MEDIA-REC-006, scope=line, role=Test)
+test('new flat-list videos have stable, scoped thumbnail targets without fetching bytes', async (t) => {
+  const f = fixture(t);
+  const first = entry(A, { availability: 'unknown' });
+  const second = entry(B, { occurrenceKey: 'p:2' });
+  f.result(list([first, second, entry(A, { occurrenceKey: 'p:3' })]));
+  await f.step(720);
+  const a = f.worker.video(videoId(A)).artworkId;
+  const b = f.worker.video(videoId(B)).artworkId;
+  assert.ok(a && b && a !== b);
+  assert.deepEqual(f.worker.artworkTarget(a), { kind: 'video', key: 'thumbnail:mq:v1', videoKey: A });
+  assert.deepEqual(f.worker.artworkTarget(b), { kind: 'video', key: 'thumbnail:mq:v1', videoKey: B });
+  assert.ok(!JSON.stringify(f.changes).includes(A));
+  f.result(list([entry(B, { availability: 'restricted' }), entry(A, { occurrenceKey: 'p:2', title: 'New title' })]));
+  f.request();
+  await f.step(721);
+  assert.equal(f.worker.video(videoId(A)).artworkId, a);
+  assert.equal(f.worker.video(videoId(B)).artworkId, null);
+  assert.equal(f.worker.artworkTarget(b), null);
+});
+
+// @relation(RF-SWT-MEDIA-REC-006, scope=line, role=Test)
 test('sparse video fields preserve known facts and scoped, revocable artwork', async (t) => {
   const f = fixture(t);
   const title = '🎞'.repeat(300);

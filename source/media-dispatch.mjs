@@ -264,12 +264,23 @@ export function createMediaDispatch({ctx,...services}) {
   const {library,catalog,snapshotReady=()=>true}=services;
   const catalogPage=catalogPages(ctx,catalog,library,snapshotReady);
   const control=commands(ctx,services);
+  // HELM devices multiplex through one REC peer. Share a cache miss, but
+  // never let an aborted peer's request own a new connection's response.
+  const loadingArtwork=new Map();
+  async function readArtwork(id,signal) {
+    const pending=loadingArtwork.get(id);
+    if (pending && pending.signal===signal) return pending.result;
+    const result=artwork(services,id,signal);
+    loadingArtwork.set(id,{signal,result});
+    try { return await result; }
+    finally { if (loadingArtwork.get(id)?.result===result) loadingArtwork.delete(id); }
+  }
   return async (method,p,signal)=>{
     try {
       signal?.throwIfAborted();
       switch (method) {
         case 'rec.catalog': shape(p,['cursor']); return await catalogPage(p.cursor);
-        case 'rec.artwork': shape(p,['id']); return await artwork(services,p.id,signal);
+        case 'rec.artwork': shape(p,['id']); return await readArtwork(p.id,signal);
         case 'rec.control': return control(p,signal);
         case 'rec.file': {
           shape(p,['id','revision','offset','length']);

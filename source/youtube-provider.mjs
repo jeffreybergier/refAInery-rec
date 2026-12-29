@@ -169,9 +169,9 @@ export function createYouTubeProvider({ db, atomic, now }, { cookieFile, tempRoo
         return acquireMedia(tools, cwd, { videoKey, workDir, signal: deadline, onStart: start(onStart), onProgress, onProcessing });
       });
     },
-    async artwork({ kind, key, signal }) {
+    async artwork({ kind, key, videoKey, signal }) {
       checkAbort(signal);
-      const url = artworkURL(kind, key);
+      const url = artworkURL(kind, key, videoKey);
       return operation('artwork', signal, (_cwd, _credential, deadline) => fetchRaster(url, deadline, { now }), false);
     },
   };

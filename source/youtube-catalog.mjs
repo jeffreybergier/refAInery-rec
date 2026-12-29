@@ -108,6 +108,7 @@ export function createYouTubeCatalog(ctx, { provider }) {
 
   function recover() {
     atomic(() => {
+      records.backfillThumbnails();
       const at = now();
       if (!read.get()) {
         init.run(CADENCE, at);

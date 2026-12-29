@@ -159,6 +159,53 @@ test('real workers retain completed bytes and history under provider loss and re
   assert.equal((await rows()).filter(row=>row.kind==='history').length,1);
 });
 
+// @relation(RF-SWT-MEDIA-REC-006, RF-SWT-MEDIA-REC-025, scope=line, role=Test)
+test('video thumbnails backfill locally, load once on demand and survive REC restart',async t=>{
+  const root=mkdtempSync(join(tmpdir(),'rec-video-thumbnails-'));
+  const artworkRoot=join(root,'artwork'); await mkdir(artworkRoot);
+  const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC','base64');
+  const videoKey='Abc_123-xyz';
+  let db, calls=0;
+  t.after(()=>{ db?.close(); rmSync(root,{recursive:true,force:true}); });
+  function start(seed=false) {
+    db=new Library(join(root,'db'));
+    const ctx=db.mediaContext(()=>1000);
+    db.migrateMedia('catalog',migrateCatalog);
+    if (seed) ctx.atomic(()=>{
+      const insert=ctx.db.prepare('INSERT INTO yt_videos VALUES (?,?,NULL,NULL,?)');
+      for (const [i,key,availability] of [[1,videoKey,'unknown'],[2,'BBBBBBBBBBB','private']]) {
+        const record={...video,id:id(i),availability};
+        insert.run(record.id,key,JSON.stringify(record)); ctx.project('video',record.id,record);
+      }
+    });
+    const provider={async artwork(target) {
+      calls++;
+      assert.equal(target.kind,'video'); assert.equal(target.videoKey,videoKey);
+      assert.equal(target.key,'thumbnail:mq:v1');
+      return {mime:'image/png',bytes:png};
+    }};
+    const catalog=createYouTubeCatalog(ctx,{provider}); catalog.recover();
+    return createMediaDispatch({ctx,catalog,provider,artworkRoot,
+      library:{usage:async()=>({completedBytes:0,incompleteBytes:0})}});
+  }
+  const dispatch=start(true);
+  const page=await dispatch('rec.catalog',{cursor:null});
+  const [first,unavailable]=page.rows.filter(row=>row.type==='video');
+  assert.equal(calls,0);
+  assert.match(first.artworkId,/^rca_[a-f0-9]{64}$/);
+  assert.equal(unavailable.artworkId,null);
+  assert.ok(!JSON.stringify(page).includes(videoKey));
+  const params={id:first.artworkId}, expected={...params,mime:'image/png',data:png.toString('base64')};
+  const replies=await Promise.all([dispatch('rec.artwork',params),dispatch('rec.artwork',params)]);
+  assert.deepEqual(replies,[expected,expected]);
+  assert.equal(calls,1);
+  db.close();
+  const after=start();
+  assert.deepEqual(await after('rec.catalog',{cursor:null}),page);
+  assert.deepEqual(await after('rec.artwork',params),expected);
+  assert.equal(calls,1);
+});
+
 // @relation(RF-SWT-MEDIA-REC-025, scope=line, role=Test)
 test('only scoped raster artwork is returned, and provider errors never escape',async t=>{
   const db=new Library(':memory:'); t.after(()=>db.close());

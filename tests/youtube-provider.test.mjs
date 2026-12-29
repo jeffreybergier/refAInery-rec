@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { crc32 } from 'node:zlib';
 import test from 'node:test';
 import { createYouTubeProvider, migrate, ProviderError } from '../source/youtube-provider.mjs';
-import { fetchRaster, rasterMime } from '../source/youtube-provider/artwork.mjs';
+import { artworkURL, fetchRaster, rasterMime } from '../source/youtube-provider/artwork.mjs';
 import { commands, systemRun } from '../source/youtube-provider/tools.mjs';
 import { a, art, audio, b, empty, format, jar, lists, playlist, saved, sentinel } from './fixtures/youtube-provider/extractor.mjs';
 
@@ -457,6 +457,24 @@ test('artwork rejects raw URLs, oversized/non-raster payloads, private DNS and r
     return request;
   };
   const lookup = async () => [{ address: '8.8.8.8', family: 4 }];
+  const thumbnail = artworkURL('video', 'thumbnail:mq:v1', 'Abc_123-xyz');
+  assert.equal(thumbnail.href, 'https://i.ytimg.com/vi/Abc_123-xyz/mqdefault.jpg');
+  for (const key of [null, '../anything', 'bad/name123', 'too-long-123', 'https://example.invalid/']) {
+    assert.throws(() => artworkURL('video', 'thumbnail:mq:v1', key), isCode('unavailable'));
+  }
+  assert.throws(() => artworkURL('playlist', 'thumbnail:mq:v1', a), isCode('unavailable'));
+  for (const href of [`${thumbnail}?signature=secret`, `${thumbnail}#bad`, thumbnail.href.replace('i.ytimg.com', 'yt3.ggpht.com'),
+    thumbnail.href.replace('mqdefault', 'maxresdefault'), `https://i.ytimg.com/${art}=s512`]) {
+    await assert.rejects(fetchRaster(new URL(href), undefined, { lookup: () => assert.fail('unexpected DNS') }), isCode('unavailable'));
+  }
+  const image = await fetchRaster(thumbnail, undefined, { lookup, request(url, options, respond) {
+    assert.equal(url.href, thumbnail.href);
+    assert.equal(options.headers.cookie, undefined);
+    return reply(200, tinyJpeg, 'image/jpeg')(url, options, respond);
+  } });
+  assert.equal(image.mime, 'image/jpeg');
+  assert.equal(rasterMime(image.bytes), 'image/jpeg');
+  await assert.rejects(fetchRaster(thumbnail, undefined, { lookup, request: reply(302) }), isCode('unavailable'));
   await assert.rejects(fetchRaster(destination, undefined, { lookup, request: reply(302) }), isCode('unavailable'));
   assert.deepEqual(await fetchRaster(destination, undefined, { lookup, request: reply(200) }), { mime: 'image/png', bytes: tinyPng });
   const metadata = Buffer.alloc(4 + text.length);
@@ -465,6 +483,7 @@ test('artwork rejects raw URLs, oversized/non-raster payloads, private DNS and r
   text.copy(metadata, 4);
   const withMetadata = Buffer.concat([tinyJpeg.subarray(0, 2), metadata, tinyJpeg.subarray(2)]);
   const sanitized = await fetchRaster(destination, undefined, { lookup, request: reply(200, withMetadata, 'image/jpeg') });
+  assert.deepEqual(image, sanitized); // same metadata stripping on both approved hosts
   assert.equal(sanitized.mime, 'image/jpeg');
   assert.ok(!sanitized.bytes.includes(text));
   assert.equal(rasterMime(sanitized.bytes), 'image/jpeg');

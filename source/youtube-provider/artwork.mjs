@@ -5,14 +5,18 @@ import ipaddr from 'ipaddr.js';
 import { abortError, checkAbort, ProviderError, throttle } from './tools.mjs';
 
 const HOSTS = { g: 'yt3.ggpht.com', u: 'yt3.googleusercontent.com' };
+const VIDEO_HOST = 'i.ytimg.com';
+// A private rendition selector, never an extractor URL. REC pins the first
+// validated raster in its write-once cache under the video's scoped ID.
+export const VIDEO_THUMBNAIL = 'thumbnail:mq:v1';
 const ASSET = /^[A-Za-z0-9_-]{24,196}$/;
 const LIMIT = 262144;
 const sizeOK = (w, h) => w > 0 && w <= 512 && h > 0 && h <= 512;
 
 // @relation(RF-SW-MEDIA-REC-006, RF-SW-MEDIA-REC-025, scope=range_start, role=Implementation)
 export function artworkKey(raw) {
-  // Only opaque, versioned yt3 asset paths. A /vi/<video>/default.jpg URL is
-  // mutable under the same video ID; signed/query-bearing URLs are not tokens.
+  // Only extract opaque yt3 tokens here. Standard video thumbnails are
+  // addressed separately using the catalog's video key, not a supplied URL.
   const candidates = Array.isArray(raw.thumbnails) ? raw.thumbnails.slice(-64).reverse() : [];
   for (const value of [raw.thumbnail, ...candidates.map(x => x?.url)]) {
     if (typeof value !== 'string' || value.length > 512) continue;
@@ -26,7 +30,10 @@ export function artworkKey(raw) {
   return null;
 }
 
-export function artworkURL(kind, key) {
+export function artworkURL(kind, key, videoKey) {
+  if (kind === 'video' && key === VIDEO_THUMBNAIL && typeof videoKey === 'string' && /^[A-Za-z0-9_-]{11}$/.test(videoKey)) {
+    return new URL(`https://${VIDEO_HOST}/vi/${videoKey}/mqdefault.jpg`);
+  }
   const match = typeof key === 'string' && /^avatar:([gu]):([A-Za-z0-9_-]{24,196})$/.exec(key);
   if (!['video', 'playlist'].includes(kind) || !match) throw new ProviderError('unavailable');
   return new URL(`https://${HOSTS[match[1]]}/${match[2]}=s512`);
@@ -157,8 +164,11 @@ function publicIP(record) {
 
 export async function fetchRaster(url, signal, { lookup = dnsLookup, request = httpsRequest, now = Date.now } = {}) {
   checkAbort(signal);
-  if (!(url instanceof URL) || url.protocol !== 'https:' || !Object.values(HOSTS).includes(url.hostname)
-      || url.port || url.username || url.password || url.search || url.hash || !/^\/[A-Za-z0-9_-]{24,196}=s512$/.test(url.pathname)) {
+  if (!(url instanceof URL) || url.protocol !== 'https:' || url.port || url.username || url.password || url.search || url.hash) {
+    throw new ProviderError('unavailable');
+  }
+  if (url.hostname === VIDEO_HOST ? !/^\/vi\/[A-Za-z0-9_-]{11}\/mqdefault\.jpg$/.test(url.pathname)
+    : !Object.values(HOSTS).includes(url.hostname) || !/^\/[A-Za-z0-9_-]{24,196}=s512$/.test(url.pathname)) {
     throw new ProviderError('unavailable');
   }
   const timeout = AbortSignal.timeout(15_000);
