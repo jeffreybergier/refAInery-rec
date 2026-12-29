@@ -9,7 +9,7 @@ import { acquire, maxAudioBytes, storageFailure } from './podcast-audio-transfer
 const maxChunk=196608, maxSessions=64, maxAttempts=4;
 const baseKeys=['id','ref','offset','length','version'];
 const sessionPattern=/^[A-Za-z0-9_-]{8,128}$/;
-const completeName=/^([a-f0-9]{64})\.([a-f0-9]{64})\.([a-f0-9]{64})\.([a-z0-9]+)\.audio$/;
+const completeName=/^([a-f0-9]{64})\.([a-f0-9]{64})\.([a-f0-9]{64})\.([a-z0-9]+)(?:\.([1-9][0-9]*))?\.audio$/;
 const partialName=/^[a-f0-9]{64}\.[a-f0-9]{64}\.part$/;
 const storageError=()=>Object.assign(new Error('Podcast storage unavailable'),{storage:true});
 const fileKey=(id,ref)=>`${id}.${ref}`;
@@ -36,6 +36,7 @@ export function createPodcastAudio(db,{root,signal,now=Date.now,resolve,get,stat
   }
   const automatic=record=>Boolean(record?.active && record.eligible);
   const retained=record=>Boolean(record?.active && (record.eligible || record.expiresAt>now()));
+  const sameLifetime=(entry,record)=>record && entry.generation===record.generation;
   function expirePins(entry) {
     const at=now();
     for (const [session,until] of entry.pins) if (until<=at) unpin(entry,session);
@@ -57,16 +58,17 @@ export function createPodcastAudio(db,{root,signal,now=Date.now,resolve,get,stat
       if (partialName.test(item.name)) { await remove(path); continue; }
       const match=completeName.exec(item.name);
       if (!match) continue;
-      const [,id,ref,version,kind]=match;
+      const [,id,ref,version,kind,savedGeneration='0']=match;
+      const generation=Number(savedGeneration);
       const record=db.podcastAudio(id);
       const s=await lstat(path);
       const key=fileKey(id,ref);
-      if (record?.ref!==ref || !retained(record) || kind!==audioKind(record.mime) || !s.isFile() ||
+      if (record?.ref!==ref || !retained(record) || record.generation!==generation || kind!==audioKind(record.mime) || !s.isFile() ||
         (s.mode&0o077) || s.uid!==process.getuid() || !s.size || s.size>maxAudioBytes ||
         used+s.size>budgetBytes || entries.has(key)) {
         await remove(path); continue;
       }
-      entryFor(id,ref).file={path,version,kind,size:s.size};
+      Object.assign(entryFor(id,ref),{generation,file:{path,version,kind,size:s.size}});
       used+=s.size;
     }
   }
@@ -84,13 +86,14 @@ export function createPodcastAudio(db,{root,signal,now=Date.now,resolve,get,stat
   }
   function prune(entry) {
     if (entry.cleaning) return entry.cleaning;
-    const record=current(entry), wanted=mayAcquire(entry,record);
+    const record=current(entry), currentLifetime=sameLifetime(entry,record);
+    const wanted=mayAcquire(entry,record) && currentLifetime;
     if (!wanted) entry.controller?.abort();
     if (entry.running) return;
     if (!wanted) {
       entry.failure=null; entry.attempts=0; entry.pressure=0;
     }
-    if (entry.file && !retained(record) && !entry.pins.size) entry.file.discard=true;
+    if (entry.file && (!retained(record) || !currentLifetime) && !entry.pins.size) entry.file.discard=true;
     const dropPart=entry.partial && (!wanted || entry.dropPart);
     const dropFile=entry.file?.discard && !entry.readers;
     if (!dropPart && !dropFile) return;
@@ -126,18 +129,28 @@ export function createPodcastAudio(db,{root,signal,now=Date.now,resolve,get,stat
     if (jobs.size>=concurrency || entry.file || entry.running || entry.cleaning || entry.dropPart && entry.partial ||
       entry.failure?.retryAt>now() || !mayAcquire(entry,record)) return;
     entry.running=true;
+    entry.generation=record.generation;
     const controller=entry.controller=new AbortController();
     const attempt=AbortSignal.any([stopped,controller.signal,AbortSignal.timeout(attemptMs)]);
+    const wanted=()=>{
+      const record=current(entry);
+      return sameLifetime(entry,record) && mayAcquire(entry,record);
+    };
+    const check=()=>{
+      if (!wanted()) controller.abort();
+      attempt.throwIfAborted();
+    };
     const task=(async()=>{
       try {
-        const result=await acquire(record,{signal:attempt,resolve,get,now,path:entry.path,partial:entry.partial,
+        const result=await acquire(record,{signal:attempt,resolve,get,now,path:entry.path,partial:entry.partial,check,
           reset:()=>dropPartial(entry),install:value=>{entry.partial=value;entry.dropPart=false;},room});
-        if (!mayAcquire(entry,current(entry))) { entry.dropPart=true; return; }
-        attempt.throwIfAborted();
-        const path=join(root,`${entry.key}.${result.version}.${result.kind}.audio`);
+        check();
+        // Keep pre-upgrade filenames valid until a placement changes.
+        const generation=entry.generation ? `.${entry.generation}` : '';
+        const path=join(root,`${entry.key}.${result.version}.${result.kind}${generation}.audio`);
         await rename(entry.path,path);
         // Commit visibility only after the rename and a new library lookup.
-        entry.file={...result,path,discard:!mayAcquire(entry,current(entry))};
+        entry.file={...result,path,discard:attempt.aborted || !wanted()};
         entry.partial=null; entry.attempts=0; entry.pressure=0; entry.failure=null;
       } catch (error) {
         if (controller.signal.aborted || stopped.aborted) {
@@ -205,7 +218,7 @@ export function createPodcastAudio(db,{root,signal,now=Date.now,resolve,get,stat
         const record=current(entry);
         demand(record,409);
         expirePins(entry);
-        demand(play ? entry.pins.has(session) : retained(record),404);
+        demand(play ? entry.pins.has(session) : retained(record) && sameLifetime(entry,record),404);
         return {id:entry.id,ref:entry.ref,offset,total:file.size,version:file.version,
           mime:audioMime(file.kind),data:bytes.toString('base64')};
       } catch (error) {
@@ -240,9 +253,10 @@ export function createPodcastAudio(db,{root,signal,now=Date.now,resolve,get,stat
     demand(audioKind(record.mime),404);
     if (!play) demand(retained(record),404);
     if (entry) expirePins(entry);
-    // Never repin an expired historical file after its last session lapsed.
-    if (entry?.file && !retained(record) && !entry.pins.size) void prune(entry)?.catch(()=>{});
-    if (entry?.file && !entry.file.discard && !entry.cleaning) {
+    // Never repin an expired historical file after its last session lapsed,
+    // or resume a partial belonging to a former placement.
+    if (entry && (!retained(record) || !sameLifetime(entry,record))) void prune(entry)?.catch(()=>{});
+    if (entry?.file && !entry.file.discard && !entry.cleaning && (play || sameLifetime(entry,record))) {
       const operation=chunk(entry,p,play,deliverySignal);
       reads.add(operation);
       try { return await operation; } finally { reads.delete(operation); }

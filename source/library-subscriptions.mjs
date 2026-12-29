@@ -62,6 +62,7 @@ export function configure(lib,input,collection) {
           activate.run(s.id,s.url);
           schedule.run(s.id);
           pending.run(s.id,collection);
+          if (prev && collection==='podcast') lib.podcasts.resetLifetime(s.id);
         }
         lib.put({type:'source',id:s.id,...sourceDefaults,newsActive:false,newsKnown:false,...prev,active:true,
           [fields.active]:true,[fields.known]:true,[fields.title]:s.title,[fields.folders]:folders(s.paths,collection)});
@@ -72,7 +73,7 @@ export function configure(lib,input,collection) {
         db.prepare('UPDATE sources SET active=? WHERE id=?').run(+row.active,id);
         db.prepare('DELETE FROM pending_memberships WHERE source=? AND collection=?').run(id,collection);
         lib.put(row);
-        if (collection==='podcast') lib.podcasts.deactivate(id);
+        if (collection==='podcast') lib.podcasts.resetLifetime(id);
       }
       db.prepare('INSERT OR IGNORE INTO collection_config VALUES(?)').run(collection);
       config[fields.status]='configured';

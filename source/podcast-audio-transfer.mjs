@@ -46,14 +46,17 @@ function inspect(result,partial,record,now) {
 }
 
 // @relation(RF-SW-REC-POD-003, scope=range_start, role=Implementation)
-export async function acquire(record,{signal,resolve,get,now,path,partial,reset,install,room}) {
+export async function acquire(record,{signal,resolve,get,now,path,partial,check,reset,install,room}) {
   try { await room(0,true,signal); }
   catch (error) {
     if (storageFailure(error)) throw retry({storage:true,beforeNetwork:true,keep:true});
     throw error;
   }
-  const result=await publicRequest(record.url,url=>partial?.etag && partial.url===url ?
-    {Range:`bytes=${partial.size}-`,'If-Range':partial.etag} : {},{signal,resolve,get});
+  check();
+  const result=await publicRequest(record.url,url=>{
+    check();
+    return partial?.etag && partial.url===url ? {Range:`bytes=${partial.size}-`,'If-Range':partial.etag} : {};
+  },{signal,resolve,get});
   const body=result.body ?? (Buffer.isBuffer(result.bytes)?[result.bytes]:null);
   let file,iterator;
   try {

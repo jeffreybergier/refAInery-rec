@@ -9,6 +9,11 @@ import { batch, continuation, demand, identifier, jsonBytes, legacyPage, maxResp
 export { demand } from './document-wire.mjs';
 const operation = s => typeof s==='string' && /^[a-zA-Z0-9_-]{8,128}$/.test(s);
 const projection = row=>episodeProjection(collectionProjection(row));
+// Normal due limits, retries and backoff still apply, including on re-add.
+function refreshFeedValidators(db) {
+  db.exec(`UPDATE sources SET etag=NULL, modified=NULL,
+    due=CASE WHEN failures=0 THEN 0 ELSE due END WHERE etag IS NOT NULL OR modified IS NOT NULL;`);
+}
 
 // The stable numeric order doubles as the catalog's keyset sort order. The
 // unlisted kinds are joined into visible rows at the snapshot high-water mark.
@@ -62,10 +67,7 @@ export class Library {
       this.db.exec(`CREATE TABLE IF NOT EXISTS document_bodies(ref TEXT PRIMARY KEY,descriptor TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS document_upgrades(profile TEXT PRIMARY KEY);`);
       if (this.db.prepare('INSERT OR IGNORE INTO document_upgrades VALUES(?)').run(profile).changes) {
-        // One unconditional refresh per old validator set. Normal due limits,
-        // retries, and backoff still apply, including to disabled sources.
-        this.db.exec(`UPDATE sources SET etag=NULL, modified=NULL,
-          due=CASE WHEN failures=0 THEN 0 ELSE due END WHERE etag IS NOT NULL OR modified IS NOT NULL;`);
+        refreshFeedValidators(this.db);
       }
     });
     // @relation(RF-SW-REC-DOC-003, scope=range_end)
@@ -78,6 +80,13 @@ export class Library {
       }
       const legacy=migrateSubscriptions(this);
       this.podcasts=new PodcastState(this);
+      if (this.db.prepare('PRAGMA user_version').get().user_version===0) {
+        // A 304 cannot populate enclosure metadata for a feed last parsed by
+        // legacy REC. Refresh once, also for DBs already on the Podcasts schema,
+        // without creating pending memberships or changing read state.
+        refreshFeedValidators(this.db);
+        this.db.exec('PRAGMA user_version=1');
+      }
       if (legacy) {
         let after='';
         const items=this.db.prepare(`SELECT current.id,data FROM current JOIN changes USING(seq)

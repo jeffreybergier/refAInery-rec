@@ -6,7 +6,7 @@ import { assembled } from './assembled.mjs';
 
 // @relation(RF-SWT-HELM-POD-001, RF-SWT-REC-POD-001, scope=line, role=Test)
 test('local and protected podcast clients share ordered state and recover the original receipt',{timeout:15000},async t=>{
-  const {id,local,remote,pat,close}=await assembled(undefined,{podcastFixture:true});
+  const {id,newsAudioId,local,remote,pat,close}=await assembled(undefined,{podcastFixture:true});
   t.after(close);
   async function call(base,path,body,status=200) {
     const headers={Origin:base};
@@ -40,4 +40,15 @@ test('local and protected podcast clients share ordered state and recover the or
   await call(remote,`audio?id=${id}&ref=${ref}&offset=0&length=1&version=`,undefined,404);
   const session='fixture-session';
   assert.deepEqual(await call(remote,'play',{id,ref,session,release:true}),{id,ref,session,released:true});
+
+  const news=sync.rows.find(row=>row.id===newsAudioId);
+  assert.equal(news.audioMime,'audio/wav'); assert.equal(news.read,false);
+  assert.equal(sync.rows.find(row=>row.id===news.source).podcastKnown,false);
+  for (const base of [local,remote]) {
+    await call(base,`audio?id=${news.id}&ref=${news.audioRef}&offset=0&length=1&version=`,undefined,404);
+    await call(base,'play',{id:news.id,ref:news.audioRef,session,offset:0,length:1,version:''},404);
+  }
+  const deniedOp=randomUUID();
+  await call(remote,'podcast',{id:news.id,operationId:deniedOp,action:'checkpoint',positionMs:100},404);
+  await call(local,`receipt?operationId=${deniedOp}`,undefined,404);
 });

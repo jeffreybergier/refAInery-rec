@@ -23,7 +23,10 @@ export async function assembled(tlsDir,{mediaFixture=false,podcastFixture=false}
     <outline text="Science"><outline text="Weekend Journal" xmlUrl="https://news.invalid/feed"/></outline>
     <outline text="evening wire" xmlUrl="https://news.invalid/empty"/>
   </body></opml>`;
-  const [source]=subscriptions(xml);
+  const [source,newsOnly]=subscriptions(xml);
+  const podcastOpml=`<opml><body><outline text="Weekend Journal" xmlUrl="${source.url}"/></body></opml>`;
+  const newsAudio=podcastFixture ? feed(`<rss><channel><item><guid>news-audio</guid><title>News enclosure</title>
+    <enclosure url="http://127.0.0.1/news.wav" type="audio/wav" length="124"/></item></channel></rss>`,newsOnly.url)[0] : null;
   const enclosure=podcastFixture ? '<enclosure url="https://news.invalid/episode.mp3" type="audio/x-mp3" length="1234"/>' : '';
   const items=feed(`<rss><channel><item><guid>1</guid><title>Morning in Kyoto</title><link>https://news.invalid/story</link>${enclosure}
     <pubDate>2026-12-26T08:00:00Z</pubDate><content:encoded><![CDATA[<h2>First light</h2><p>京都の朝</p><p>Read <b>offline</b> on both devices.</p><blockquote>Shared reading state.</blockquote><ul><li>Morning walk</li><li>Breakfast</li></ul>]]></content:encoded></item>
@@ -33,15 +36,19 @@ export async function assembled(tlsDir,{mediaFixture=false,podcastFixture=false}
   await Promise.all([cfg,state].map(d=>mkdir(d,{recursive:true,mode:0o700})));
   await writeFile(join(cfg,'module.key'),key,{mode:0o600});
   await writeFile(join(cfg,'subscriptions.opml'),xml,{mode:0o600});
-  if (podcastFixture) await writeFile(join(cfg,'podcasts.opml'),xml,{mode:0o600});
+  if (podcastFixture) await writeFile(join(cfg,'podcasts.opml'),podcastOpml,{mode:0o600});
   const database=join(state,'library.sqlite');
   await writeFile(database,'',{mode:0o600,flag:'wx'});
   const db=new Library(database);
   try {
     db.configure(xml);
-    if (podcastFixture) db.configure(xml,'podcast');
+    if (podcastFixture) db.configure(podcastOpml,'podcast');
     else db.receive(source,[],{},Date.now()); // News fixture articles arrive after an empty baseline.
     db.receive(source,items,{},Date.now());
+    if (newsAudio) {
+      db.receive(newsOnly,[],{},Date.now());
+      db.receive(newsOnly,[newsAudio],{},Date.now());
+    }
     db.db.exec('UPDATE sources SET due=8000000000000000');
     if (mediaFixture) {
       const videoId='a'.repeat(64), completedRoot=join(state,'media','completed'), workRoot=join(state,'media','work');
@@ -78,6 +85,6 @@ export async function assembled(tlsDir,{mediaFixture=false,podcastFixture=false}
       role==='rec' ? hub.callModule(role,...args) : peers.hub.callModule(role,...args)}});
     const local=`http://127.0.0.1:${app.local.port}`,remote=`${tls?'https':'http'}://127.0.0.1:${app.web.port}`;
     if (tlsDir) await writeFile(join(tlsDir,'noc.profile'),`${remote}\n${pat}\n`,{mode:0o600,flag:'wx'});
-    return {hub,local,remote,pat,close,id:items[0].id};
+    return {hub,local,remote,pat,close,id:items[0].id,newsAudioId:newsAudio?.id};
   } catch (error) { await close(); throw error; }
 }
