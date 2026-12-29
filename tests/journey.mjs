@@ -25,7 +25,9 @@ try {
     await new Promise(resolve=>process.once('SIGUSR1',resolve));
   }
   let connected=true, bodies=0;
+  const operations=[];
   const relay={callModule(role,method,input) {
+    if (method==='rec.read' || method==='rec.receipt') operations.push({method,input});
     if (!connected) return {status:503};
     if (method==='rec.bodies') ++bodies;
     return hub.callModule(role,method,input);
@@ -82,14 +84,27 @@ try {
     await wait(true); await control('Mark unread');
     connected=false;
     await d.label('Offline · Cached articles');
+    const offlineStart=operations.length;
     await d.click('Mark unread');
     // A queued change takes precedence over the offline footer.
     await d.label('Reading state pending'); await control('Mark read');
+    const offlineWrite=()=>operations.slice(offlineStart).find(e=>e.method==='rec.read');
+    await d.wait(offlineWrite,'unread write attempted against the disconnected relay');
+    const {operationId}=offlineWrite().input;
+    const unread={id,read:false,operationId};
+    assert.ok(operationId);
+    assert.deepEqual(offlineWrite().input,unread);
     assert.equal((await item()).read,true);
     await d.reload(); await d.follow(route); await d.label('First light');
     await d.label('Reading state pending'); await control('Mark read');
     assert.equal((await item()).read,true);
+    const recoveryStart=operations.length;
     connected=true; await wait(false);
+    await d.wait(s=>match(s,'Mark read','controls')?.disabled===false &&
+      !match(s,'Reading state pending') && !match(s,'Offline · Cached articles'),'confirmed unread after reconnect');
+    assert.deepEqual(operations.slice(recoveryStart),[
+      {method:'rec.receipt',input:{operationId}},{method:'rec.read',input:unread}
+    ],'check the exact receipt before replaying the one durable unread operation');
     assert.equal(bodies,2,'no body transfer for read changes or warm reload');
     console.log('Second client read seen on WASM; WASM offline unread survived reload and synchronized');
     if (dir) await new Promise(resolve=>process.once('SIGUSR1',resolve));
