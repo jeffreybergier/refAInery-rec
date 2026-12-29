@@ -1,5 +1,5 @@
 import { assembled } from './assembled.mjs';
-import { withBrowser } from '../../refAInery-helm/source/tests/system/browser.mjs';
+import { match, withBrowser } from '../../refAInery-helm/source/tests/system/browser.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { writeFile } from 'node:fs/promises';
 import assert from 'node:assert/strict';
@@ -35,14 +35,15 @@ try {
     async function capture(name) {
       if (shots) await writeFile(join(shots,name+'.png'),(await d.capture()).png);
     }
-    await d.label('News & feeds'); await capture('factory');
-    const control=text=>d.wait(s=>s.controls.some(c=>c.text===text),text);
+    await d.label('News & media'); await capture('factory');
+    const control=text=>d.wait(s=>match(s,text,'controls')?.disabled===false,text);
     await d.click('Use Cleanroom'); await control('Use After Hours'); await capture('cleanroom');
     await d.click('Use After Hours'); await control('Use Cleanroom');
-    await d.click('REC');
+    await d.click('REC'); await d.label('Podcasts'); await d.click('News');
+    const leafLabels=s=>s.labels.filter(l=>l.screen===s.leaf).map(l=>l.text);
     const collections=async()=>{
-      const sources=await d.wait(s=>s.labels.filter(l=>l.text==='2').length===4,'collection and feed unread counts');
-      const labels=sources.labels.filter(l=>l.screen===sources.leaf).map(l=>l.text);
+      const sources=await d.wait(s=>leafLabels(s).filter(t=>t==='2').length===4,'News collection and feed unread counts');
+      const labels=leafLabels(sources);
       const names=['All articles','Unread','History','Science','evening wire','Weekend Journal'];
       assert.deepEqual(labels.filter(t=>names.includes(t)),names);
       assert.deepEqual(labels.filter(t=>/^\d+$/.test(t)),['2','2','0','2','0','2']);
@@ -78,12 +79,15 @@ try {
         Origin:remote,'Content-Type':'application/json','X-RefAInery-Request':'rec-read'},body:JSON.stringify({id,read:true,operationId:randomUUID()})});
       assert.equal(response.status,200);
     }
-    await wait(true); await d.wait(s=>s.controls.some(c=>c.text==='Mark unread'),'remote read');
+    await wait(true); await control('Mark unread');
     connected=false;
+    await d.label('Offline · Cached articles');
     await d.click('Mark unread');
-    await d.label('Offline · Cached articles'); await delay(1600);
+    // A queued change takes precedence over the offline footer.
+    await d.label('Reading state pending'); await control('Mark read');
     assert.equal((await item()).read,true);
-    await d.reload(); await d.follow(route); await d.label('First light'); await d.label('Mark read');
+    await d.reload(); await d.follow(route); await d.label('First light');
+    await d.label('Reading state pending'); await control('Mark read');
     assert.equal((await item()).read,true);
     connected=true; await wait(false);
     assert.equal(bodies,2,'no body transfer for read changes or warm reload');

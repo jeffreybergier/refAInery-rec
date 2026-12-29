@@ -29,7 +29,7 @@ const state=db=>db.get(source.id);
 const row=(db,name)=>db.item(episodes(name)[0].id);
 const ids=(...names)=>episodes(...names).map(item=>item.id);
 
-// @relation(RF-SWT-REC-POD-001, RF-SWT-REC-006, scope=line, role=Test)
+// @relation(RF-SWT-REC-POD-001, scope=line, role=Test)
 test('independent last-good settings and names, deduplicated placements, same canonical history',t=>{
   const fx=fixture(t); let {db}=fx;
   assert.deepEqual(config(db),{type:'config',id:'config',status:'setup',newsStatus:'setup',podcastStatus:'setup',queueVersion:0});

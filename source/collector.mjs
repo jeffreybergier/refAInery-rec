@@ -101,6 +101,7 @@ export async function collect(db,now=Date.now(),load=download) {
 }
 // @relation(RF-SW-REC-003, scope=range_end)
 
+// @relation(RF-SW-REC-012, scope=range_start, role=Implementation)
 function dimensions(buf,mime) {
   if (mime==='image/png' && buf.length>=33 && buf.subarray(0,8).toString('hex')==='89504e470d0a1a0a' &&
       buf.toString('ascii',12,16)==='IHDR') return [buf.readUInt32BE(16),buf.readUInt32BE(20)];
@@ -127,3 +128,4 @@ export async function media(db,params,load=download) {
   return {mime,data:bytes.toString('base64')};
 }
 // @relation(RF-SW-REC-DOC-002, scope=range_end)
+// @relation(RF-SW-REC-012, scope=range_end)

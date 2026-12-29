@@ -65,20 +65,16 @@ restart; keep the fixture running for the whole UI test.
   the fixture origin. If Wi-Fi cannot be determined, opt into other networks or
   explicitly download an episode, then wait for the ready state before testing
   offline playback.
-- **iOS:** on the approved disposable device/VM only, reverse-forward just the
-  printed protected port to the guest's `127.0.0.1` at the **same port**. Use the
-  HTTPS origin (no path) and fixture PAT from the mode-0600 profile via a private
-  provisioning channel. Don't dump the profile or put the PAT in command
-  arguments, logs, screenshots, URLs, or source. The normal media-capable iOS
-  build uses Account/Keychain and the app's bundled `cacert.pem`: trust the
-  emitted `fixture-ca.pem` in a **disposable copy of that IPA** by including it
-  in the bundled CA file before repackaging/installing. Don't disable TLS
-  verification or alter host/system trust. The stock `HELM_FILE_FIXTURE=1` build
-  can consume `noc.profile` + `fixture-ca.pem` in the fixture directory for
-  connectivity checks, but currently **omits `RF_HELM_MEDIA`**; don't use it as
-  evidence of real iOS playback. See the sibling HELM README's file-based
-  fixture section for provisioning and forwarding. Discard the fixture
-  account/profile and any IPA containing the temporary CA after testing.
+- **iOS:** build from the sibling HELM checkout with
+  `podman compose run --rm -e HELM_FILE_FIXTURE=1 ios-preview`. This file-based
+  fixture build includes the same media and podcast code and resources as the
+  normal build, so use it for playback checks on the approved disposable
+  device/VM. Follow the sibling HELM README's file-based fixture section to
+  provision the generated `noc.profile` and `fixture-ca.pem` and reverse-forward
+  only the protected port to the guest's `127.0.0.1` at the **same port**. Use a
+  private provisioning channel; don't dump the mode-0600 profile or put the PAT
+  in command arguments, logs, screenshots, URLs, or source. Discard the fixture
+  profile and disposable session after testing.
 
 REC starts with both News and Podcasts subscribed to **Signal Workshop** in
 **Field recordings**, two played archive items, and the four unplayed items
