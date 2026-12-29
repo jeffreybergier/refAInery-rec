@@ -75,6 +75,7 @@ function fixture(t, { durable = false } = {}) {
   return {
     provider, attempts, changes, faults, get worker() { return worker; },
     request: () => atomic(() => worker.requestRefresh()).sync,
+    advance(minutes) { clock += time(minutes); },
     step: async (at, signal) => { clock = time(at); await worker.step({ signal }); },
     result: (...playlists) => { provider.result = async () => ({ playlists }); },
     restart(at) { assert.ok(root); db.close(); clock = time(at); open(1); },
@@ -219,6 +220,35 @@ test('failed and malformed discovery never publish candidate membership, but con
 });
 
 // @relation(RF-SWT-MEDIA-REC-028, scope=line, role=Test)
+test('slow failures and late polling do not shift the initial +5/+15/+30 deadlines', async (t) => {
+  const f = fixture(t, { durable: true });
+  f.provider.result = async () => { f.advance(2); throw reject('pagination'); };
+  await f.step(720);
+  assert.equal(f.worker.status().nextEligibleAt, time(725));
+  f.restart(724);
+  await f.step(726);
+  assert.equal(f.request().nextEligibleAt, time(735));
+  await f.step(734);
+  await f.step(735);
+  assert.equal(f.worker.status().nextEligibleAt, time(750));
+  f.restart(749);
+  await f.step(749);
+  await f.step(750);
+  assert.deepEqual(f.attempts, [720, 726, 735, 750]);
+  assert.equal(f.worker.status().nextEligibleAt, time(960));
+});
+
+// @relation(RF-SWT-MEDIA-REC-028, scope=line, role=Test)
+test('an overrun makes the missed retry eligible without moving later deadlines', async (t) => {
+  const f = fixture(t);
+  f.provider.result = async () => { f.advance(6); throw reject('network'); };
+  await f.step(720);
+  await f.step(726);
+  assert.deepEqual(f.attempts, [720, 726]);
+  assert.equal(f.worker.status().nextEligibleAt, time(735));
+});
+
+// @relation(RF-SWT-MEDIA-REC-028, scope=line, role=Test)
 test('one persisted 5/10/15-minute budget survives manual requests and exhaustion', async (t) => {
   const f = fixture(t, { durable: true });
   f.provider.result = async () => { throw reject('network'); };
@@ -336,18 +366,18 @@ test('reopening after admission spends the interrupted retry; abort after admiss
   assert.equal(f.worker.status().lastAttemptAt, time(725));
   f.restart(727);
   assert.deepEqual(f.worker.status().lastFailure, failure('interrupted'));
-  assert.equal(f.worker.status().nextEligibleAt, time(737));
+  assert.equal(f.worker.status().nextEligibleAt, time(735));
   const controller = new AbortController();
   f.provider.result = async (signal) => { controller.abort(); signal.throwIfAborted(); };
-  await f.step(736);
-  await f.step(737, controller.signal);
+  await f.step(734);
+  await f.step(735, controller.signal);
   assert.deepEqual(f.worker.status().lastFailure, failure('interrupted'));
-  assert.equal(f.worker.status().nextEligibleAt, time(752));
+  assert.equal(f.worker.status().nextEligibleAt, time(750));
   f.provider.result = async () => { throw reject('network'); };
-  await f.step(752);
+  await f.step(750);
   assert.equal(f.worker.status().retryPending, false);
   assert.equal(f.worker.status().nextEligibleAt, time(960));
-  assert.deepEqual(f.attempts, [720, 737, 752]);
+  assert.deepEqual(f.attempts, [720, 735, 750]);
 });
 
 // @relation(RF-SWT-MEDIA-REC-004, scope=line, role=Test)

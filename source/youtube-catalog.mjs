@@ -47,7 +47,7 @@ function publicSync(sync) {
   else if (failure) state = 'incomplete';
   else if (sync.lastSuccessAt !== null) state = 'current';
   const untimedBlock = block && (AUTH.has(block.code) || block.retryAt === null);
-  return { state, retryPending: sync.retryAt !== null, lastAttemptAt: sync.lastAttemptAt,
+  return { state, retryPending: !sync.inFlight && sync.retryAt !== null, lastAttemptAt: sync.lastAttemptAt,
     lastSuccessAt: sync.lastSuccessAt, lastFailure: failure,
     nextEligibleAt: sync.inFlight || untimedBlock ? null : Math.max(dueAt(sync), sync.notBefore ?? 0) };
 }
@@ -76,7 +76,10 @@ function finishFailure(sync, failure, now) {
     return;
   }
   const delay = RETRY_DELAYS[sync.attempts - 1];
-  sync.retryAt = delay === undefined ? null : Math.max(now + delay, failure.retryAt ?? 0);
+  // Chain scheduled starts, not completion times: +5, +15, +30 from admission.
+  // An older worker may have cleared retryAt before being interrupted.
+  const scheduled = sync.retryAt ?? sync.lastAttemptAt;
+  sync.retryAt = delay === undefined ? null : Math.max(scheduled + delay, failure.retryAt ?? 0);
   if (failure.retryAt !== null) sync.notBefore = Math.max(sync.notBefore ?? 0, failure.retryAt);
 }
 // @relation(RF-SW-MEDIA-REC-024, RF-SW-MEDIA-REC-028, scope=range_end)
@@ -151,9 +154,12 @@ export function createYouTubeCatalog(ctx, { provider }) {
           const at = now();
           advanceSlots(state, at);
           state.attempts = state.retryAt === null ? 1 : state.attempts + 1;
+          // Keep the retry deadline durable until settlement, including across a
+          // crash. A provider-imposed wait moves it; ordinary polling lag does not.
+          if (state.retryAt !== null) state.retryAt = Math.max(state.retryAt, state.notBefore ?? 0);
           state.inFlight = 1;
           state.lastAttemptAt = at;
-          state.manualAt = state.regularAt = state.retryAt = null;
+          state.manualAt = state.regularAt = null;
         }));
         admitted = true;
       } });
@@ -188,7 +194,7 @@ export function createYouTubeCatalog(ctx, { provider }) {
         advanceSlots(state, at);
         state.lastSuccessAt = at;
         state.attempts = state.inFlight = 0;
-        state.lastFailure = state.block = state.notBefore = null;
+        state.lastFailure = state.block = state.notBefore = state.retryAt = null;
       }));
     } catch (error) {
       // A failed SQLite/projection transaction leaves the prior snapshot
