@@ -96,7 +96,9 @@ test('podcast access is equal across both PATs and loopback, with isolated scope
       [true, dawn.id, operation.operationId, operation.action]);
     assert.deepEqual(await lookup(who, operation.operationId), receipt);
     assert.deepEqual(await lookup(local, operation.operationId), receipt);
-    assert.equal((await item(local)).positionMs, operation.positionMs, `${who.label}: shared checkpoint`);
+    const saved = await item(local);
+    assert.equal(saved.positionMs, 0, `${who.label}: short episode has no bookmark`);
+    assert.ok(saved.listenedAt, `${who.label}: listening history still shared`);
     return receipt;
   }
 

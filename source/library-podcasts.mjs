@@ -1,9 +1,16 @@
 import { demand, identifier } from './document-wire.mjs';
+import { bookmarkEligible } from './viewing-history.mjs';
 
 const day=24*60*60*1000;
 const itemDefaults={audioRef:'',audioMime:'',audioBytes:0,durationMs:0,artwork:'',season:0,episode:0,
   readAt:0,expiresAt:0,eligible:false,positionMs:0,listenedAt:0,completedAt:0,queueIndex:0};
-export const episodeProjection=row=>row.type==='item' ? {...itemDefaults,...row} : row;
+export function episodeProjection(row) {
+  if (row.type!=='item') return row;
+  const item={...itemDefaults,...row};
+  // Also reconcile later duration corrections, without fabricating a listen.
+  if (!bookmarkEligible(item.positionMs,item.durationMs)) item.positionMs=0;
+  return item;
+}
 const natural=n=>Number.isSafeInteger(n) && n>=0;
 const queueActions=new Set(['enqueue','remove','move']);
 
@@ -85,15 +92,17 @@ export class PodcastState {
   // @relation(RF-SW-REC-POD-004, scope=range_start, role=Implementation)
   mutate(p) {
     demand(p && typeof p==='object' && !Array.isArray(p));
-    const {operationId,id,action,positionMs,queueVersion,beforeId}=p;
+    const {operationId,id,action,positionMs,durationMs,queueVersion,beforeId}=p;
     const queued=queueActions.has(action);
-    const fields=['operationId','id','action',...(action==='checkpoint' ? ['positionMs'] : queued ?
+    const measured=Object.hasOwn(p,'durationMs');
+    if (measured) demand(action==='checkpoint' && natural(durationMs) && durationMs>0 && positionMs<=durationMs);
+    const fields=['operationId','id','action',...(action==='checkpoint' ? measured ? ['positionMs','durationMs'] : ['positionMs'] : queued ?
       ['queueVersion',...(action==='move' ? ['beforeId'] : [])] : [])];
     demand(identifier(id) && Object.keys(p).length===fields.length && fields.every(key=>Object.hasOwn(p,key)) &&
       (queued ? natural(queueVersion) && (action!=='move' || beforeId==='' || identifier(beforeId)) :
         action==='complete' || (action==='checkpoint' && natural(positionMs))));
     const lib=this.lib;
-    return lib.mutate(operationId,{operationId,id,action,positionMs,queueVersion,beforeId},()=>{
+    return lib.mutate(operationId,{operationId,id,action,positionMs,durationMs,queueVersion,beforeId},()=>{
       const item=lib.item(id), config=lib.get('config');
       demand(lib.get(item.source)?.podcastKnown,404);
       let orderChanged;
@@ -102,7 +111,8 @@ export class PodcastState {
         orderChanged=this.editQueue(id,action,beforeId,item.queueIndex);
       } else {
         const now=lib.now();
-        if (action==='checkpoint') lib.put({...item,positionMs,listenedAt:now});
+        // Never let a client override a known feed duration to force a bookmark.
+        if (action==='checkpoint') lib.put({...item,durationMs:item.durationMs || durationMs || 0,positionMs,listenedAt:now});
         else {
           orderChanged=this.editQueue(id,'remove','',item.queueIndex,false);
           lib.put({...this.readState(item,true,now),positionMs:0,listenedAt:now,completedAt:now,queueIndex:0});

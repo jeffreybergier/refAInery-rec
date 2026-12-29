@@ -87,13 +87,17 @@ export class Library {
         refreshFeedValidators(this.db);
         this.db.exec('PRAGMA user_version=1');
       }
-      if (legacy) {
+      // Publish corrected bookmarks through normal deltas for existing clients.
+      // No rescan of the network or changes to historical cursor snapshots.
+      if (legacy || this.db.prepare('PRAGMA user_version').get().user_version<2) {
         let after='';
         const items=this.db.prepare(`SELECT current.id,data FROM current JOIN changes USING(seq)
-          WHERE current.id>? AND json_extract(data,'$.type')='item' ORDER BY current.id LIMIT 256`);
+          WHERE current.id>? AND json_extract(data,'$.type')='item'
+          AND (${legacy ? '1' : "json_extract(data,'$.positionMs')>0"}) ORDER BY current.id LIMIT 256`);
         for (let page; (page=items.all(after)).length; after=page.at(-1).id) {
           for (const {data} of page) this.put(JSON.parse(data));
         }
+        this.db.exec('PRAGMA user_version=2');
       }
     });
   }
@@ -227,7 +231,8 @@ export class Library {
           this.db.prepare('INSERT OR IGNORE INTO bodies VALUES(?,?,?)').run(ref,doc.body,doc.images);
           this.db.prepare('INSERT OR IGNORE INTO document_bodies VALUES(?,?)').run(ref,JSON.stringify(doc.descriptor));
         }
-        const row=episodeProjection({...prev,type:'item',...item,ref,received:prev?.received ?? now,read:prev?.read ?? false,
+        const row=episodeProjection({...prev,type:'item',...item,ref,durationMs:item.durationMs || prev?.durationMs || 0,
+          received:prev?.received ?? now,read:prev?.read ?? false,
           eligible:automatic && !prev?.read && !!item.audioRef});
         this.put(baseline ? this.podcasts.readState(row,true,readNow,true) : row,{audioUrl,artworkUrl});
       }

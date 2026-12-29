@@ -157,55 +157,56 @@ if (args[0] === '--serve') {
     const sync = () => Promise.all([browser.sync(), native.sync()]);
     await stack.subscribe('podcast');
     await stack.subscribe('news');
-    await stack.publish(['dawn', 'bridge', 'long', 'missing']);
+    await stack.publish(['dawn', 'bridge']);
     await sync();
     const dawn = browser.episode('Dawn Dispatch'), bridge = browser.episode('Bridge Report');
-    const long = native.episode('Long Crossing'), missing = native.episode('Lost Signal');
-    for (const item of [dawn, bridge, long]) await Promise.all([browser.acquire(item), native.acquire(item)]);
-
-    await browser.enqueue(dawn);
+    for (const item of [dawn, bridge]) await Promise.all([browser.acquire(item), native.acquire(item)]);
+    assert.deepEqual(native.upNext, [dawn.id, bridge.id]);
+    // Deliberately reverse legacy ordinals. Neither client uses them for Up Next.
     await browser.enqueue(bridge);
-    await native.call('podcast', {}, native.queueIntent(long), 409);
+    await browser.enqueue(dawn);
+    await native.call('podcast', {}, native.queueIntent(dawn), 409);
     await sync();
-    assert.deepEqual(native.queue, [dawn.id, bridge.id]);
+    assert.deepEqual(native.upNext, [dawn.id, bridge.id]);
     assert.equal(await browser.play(dawn), 0);
     await browser.pause(12000);
     assert.equal((await browser.item(dawn.id)).read, false);
     await native.sync();
     assert.equal(native.playing, null, 'sync does not start playback');
-    assert.equal(await native.play(dawn), 12000);
+    assert.equal(await native.playFromList(dawn), 0, 'short episodes start from zero on another device');
+    await stack.publish(['dawn', 'bridge', 'long', 'missing']);
+    await sync();
+    const long = native.episode('Long Crossing'), missing = native.episode('Lost Signal');
+    await Promise.all([browser.acquire(long), native.acquire(long)]);
     assert.equal(await native.endAndAdvance(), 0);
-    assert.deepEqual(native.queue, [bridge.id]);
+    assert.deepEqual(native.upNext, [bridge.id, long.id, missing.id]);
     assert.equal(native.playing.id, bridge.id);
     assert.equal(await native.endAndAdvance(), null);
     assert.equal(native.playing, null);
     await sync();
-    assert.deepEqual(browser.queue, []);
+    assert.deepEqual(browser.upNext, [long.id, missing.id]);
     assert.equal(browser.items.filter(e => !e.read).length, 2);
 
-    await native.enqueue(long);
-    await native.enqueue(missing);
-    await sync();
     assert.equal(await native.play(long), 0);
-    await native.pause(45000);
+    await native.pause(145000);
     await browser.sync();
-    assert.equal(await browser.play(long), 45000);
+    assert.equal(await browser.play(long), 145000);
     browser.online = false;
-    const checkpoint = await browser.pause(22000); // Offline backward seek.
-    assert.equal((await native.item(long.id)).positionMs, 45000);
+    const checkpoint = await browser.pause(122000); // Offline backward seek.
+    assert.equal((await native.item(long.id)).positionMs, 145000);
     browser.online = true;
     assert.equal((await browser.flush()).operationId, checkpoint.operationId);
     await native.sync();
-    assert.equal(await native.play(long), 22000);
+    assert.equal(await native.playFromList(long), 122000);
     await stack.waitForAudio(missing, 404);
     assert.equal(await native.endAndAdvance(), null, 'unavailable next item must not falsely finish');
-    assert.deepEqual(native.queue, [missing.id]);
+    assert.deepEqual(native.upNext, [missing.id]);
     await sync();
     assert.equal(browser.episode(missing.title).read, false);
     assert.equal(browser.episode(missing.title).completedAt, 0);
     assert.equal(browser.episode(missing.title).listenedAt, 0);
-    assert.deepEqual(browser.queue, [missing.id]);
-    assert.deepEqual(native.queue, browser.queue);
+    assert.deepEqual(browser.upNext, [missing.id]);
+    assert.deepEqual(native.upNext, browser.upNext);
     assert.equal(browser.items.filter(e => !e.read).length, 1);
     for (const e of [dawn, bridge, long]) {
       assert.ok(browser.inCollection('news', e.id) && browser.inCollection('podcast', e.id));

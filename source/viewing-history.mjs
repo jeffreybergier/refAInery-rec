@@ -10,8 +10,8 @@ const stale = () => error(409, 'stale_view');
 const invalid = () => error(400, 'invalid_request');
 const missing = () => error(404, 'not_found');
 
-function eligible(position, duration) {
-  if (position === null || duration <= 480000) return false;
+export function bookmarkEligible(position, duration) {
+  if (!positiveMs(position) || !positiveMs(duration) || duration <= 480000) return false;
   // Compare rational bounds without rounding, including at MAX_SAFE_INTEGER.
   const tenths = BigInt(position) * 10n;
   const length = BigInt(duration);
@@ -70,7 +70,7 @@ export function createViewingHistory({ db, atomic, now, project }, { videoInfo }
   function state(videoId) {
     const { durationMs } = infoFor(videoId);
     const viewing = viewingValue(videoId, selectState.get(videoId));
-    if (positiveMs(durationMs) && !eligible(viewing.bookmarkMs, durationMs)) viewing.bookmarkMs = null;
+    if (positiveMs(durationMs) && !bookmarkEligible(viewing.bookmarkMs, durationMs)) viewing.bookmarkMs = null;
     return viewing;
   }
 
@@ -78,7 +78,7 @@ export function createViewingHistory({ db, atomic, now, project }, { videoInfo }
     atomic(() => {
       const duration = videoInfo(videoId)?.durationMs;
       const row = selectState.get(videoId);
-      if (!positiveMs(duration) || !row || row.bookmarkMs === null || eligible(row.bookmarkMs, duration)) return;
+      if (!positiveMs(duration) || !row || row.bookmarkMs === null || bookmarkEligible(row.bookmarkMs, duration)) return;
       db.prepare('UPDATE viewing_state SET bookmarkMs = NULL, version = version + 1 WHERE videoId = ?').run(videoId);
       project('viewing', videoId, viewingValue(videoId, selectState.get(videoId)));
     });
@@ -105,7 +105,7 @@ export function createViewingHistory({ db, atomic, now, project }, { videoInfo }
     const completed = event === 'complete';
     let bookmarkMs = row?.bookmarkMs ?? null;
     if (completed) bookmarkMs = null;
-    else if (positiveMs(duration)) bookmarkMs = eligible(positionMs, duration) ? positionMs : null;
+    else if (positiveMs(duration)) bookmarkMs = bookmarkEligible(positionMs, duration) ? positionMs : null;
 
     recordEvent(event, videoId, playId, generation);
     const version = baseVersion + 1;

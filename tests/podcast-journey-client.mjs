@@ -31,7 +31,10 @@ class Projection {
   }
   get items() { return [...this.rows.values()].filter(row => row.type === 'item'); }
   get source() { return [...this.rows.values()].find(row => row.type === 'source'); }
-  get queue() { return this.items.filter(row => row.queueIndex).sort((a,b) => a.queueIndex - b.queueIndex).map(row => row.id); }
+  get upNext() {
+    return this.items.filter(row => !row.read && this.inCollection('podcast', row.id))
+      .sort((a,b) => a.published - b.published || a.id.localeCompare(b.id)).map(row => row.id);
+  }
   itemRow(id) { return this.rows.get(id); }
   item(id) { return this.call('item', { id }); }
   episode(title) {
@@ -132,13 +135,20 @@ class Projection {
     this.playing = item;
     return this.itemRow(item.id).positionMs;
   }
-  playNext() { return this.queue.length ? this.play(this.itemRow(this.queue[0])) : null; }
+  playFromList(item) {
+    const playlist = this.upNext;
+    const start = playlist.indexOf(item.id);
+    assert.ok(start >= 0);
+    this.remaining = playlist.slice(start + 1);
+    return this.play(item);
+  }
   pause(positionMs) { return this.playbackEvent('checkpoint', { positionMs }); }
   end() { return this.playbackEvent('complete', {}); }
   async endAndAdvance() {
     assert.ok(this.online, 'queue handoff needs the confirmed projection here');
     await this.end();
-    return this.playNext();
+    const next = this.remaining.shift();
+    return next ? this.play(this.itemRow(next)) : null;
   }
   async playbackEvent(action, extra) {
     assert.ok(this.playing, 'cannot emit a playback event without a playable session');

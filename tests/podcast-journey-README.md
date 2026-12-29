@@ -28,9 +28,9 @@ receipts go through production code. No publisher URL is used by a client.
   completion, a lost-reply lookup and idempotent retry, eviction exactly at the 24-hour deadline, a
   historical replay and release, mark-unread reacquisition vs. missing audio,
   rotation, unsubscribe, and notes and history on fresh projections.
-- **RF-SYST-HELM-POD-001:** both handoff directions with confirmed positions,
-  an offline backward checkpoint, stale queue rejection, ordered continuation,
-  empty-queue stop, and preservation of the unavailable next item as unread.
+- **RF-SYST-HELM-POD-001:** automatic oldest-first Up Next, short restart, long resume in both directions,
+  an offline backward checkpoint, stale legacy queue rejection, ordered continuation,
+  local snapshot exhaustion despite new arrivals, and an unavailable next item left unread.
 
 The separate HTTP auth journey uses the same real stack, an inert asset shell
 that enables `/api/context`, and two ephemeral PATs. It checks cache-scope
@@ -94,7 +94,7 @@ those panes for module-switch checks without connecting real services.
 | --- | --- | --- |
 | Dawn Dispatch | 25 s WAV | Short completion |
 | Bridge Report | 25 s MP3 | Notes, rotation, expiry, historical replay |
-| Long Crossing | 85 s MP3 | Pause, seek, handoff and module switching |
+| Long Crossing | 600 s MP3 | Pause, seek, handoff and module switching |
 | Lost Signal | MP3 URL returns 404 | Unavailable Up Next or offline miss |
 
 Audio is generated locally by FFmpeg from modulated, speech-like tone bursts;
@@ -122,10 +122,11 @@ ctl -X POST 'http://fixture/online?client=browser'
 | `POST /rotate` | Remove Bridge Report from the RSS listing while leaving the enclosure available for historical replay. Rotate before removing the last subscription. |
 | `POST /unsubscribe-podcast` / `POST /unsubscribe-news` | Atomically replace the specified OPML with an empty collection. Inspect retained history and notes on a fresh profile. Restart the fixture for a new library. |
 
-For UI evidence, queue Dawn Dispatch and Bridge Report, pause midway on one
-platform, move to the other after sync, and check the remaining queue and shared
-News/Podcasts state after both finish. Reverse with Long Crossing followed by Lost
-Signal and use the per-client outage gate to test offline pause/seek or finish.
+For UI evidence, check that Up Next starts with Dawn Dispatch then Bridge Report.
+Pause midway through Dawn, sync, and verify another platform starts it at zero.
+Check shared News/Podcasts state after both short episodes finish. Pause Long
+Crossing midway and verify cross-device resume in both directions. Use the
+per-client outage gate to test offline pause/seek or finish before Lost Signal.
 Check notes alone do not mark played, switch modules during playback, and record
 which iOS lock/background/Bluetooth controls the test device actually supports.
 Expiry, replay and unsubscribe can be tested separately from a fresh fixture.

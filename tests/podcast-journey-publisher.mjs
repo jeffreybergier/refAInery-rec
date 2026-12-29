@@ -10,7 +10,7 @@ export const playable = ['dawn', 'bridge', 'long'];
 const definitions = {
   dawn: ['Dawn Dispatch', 25, 'wav', 116],
   bridge: ['Bridge Report', 25, 'mp3', 141],
-  long: ['Long Crossing', 85, 'mp3', 102],
+  long: ['Long Crossing', 600, 'mp3', 102],
   missing: ['Lost Signal', 25, 'mp3', 141],
 };
 const run = promisify(execFile);

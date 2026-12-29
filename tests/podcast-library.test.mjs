@@ -30,6 +30,34 @@ const row=(db,name)=>db.item(episodes(name)[0].id);
 const ids=(...names)=>episodes(...names).map(item=>item.id);
 
 // @relation(RF-SWT-REC-POD-001, scope=line, role=Test)
+test('episode bookmarks follow the video thresholds, independent of listening history',t=>{
+  const fx=fixture(t); let {db}=fx;
+  db.configure(opml(),'podcast'); fx.poll();
+  const [episode]=episodes('policy'), {id}=episode;
+  let serial=0;
+  const receive=durationMs=>db.receive(source,[{...episode,durationMs}],{},2000);
+  const checkpoint=(positionMs,extra={})=>db.podcast({id,operationId:`policy-${++serial}`,action:'checkpoint',positionMs,...extra});
+  for (const [duration,position,expected] of [[479999,120000,0],[480000,120000,0],[480001,120000,120000],
+    [600000,60000,0],[600000,60001,60001],[600000,539999,539999],[600000,540000,0]]) {
+    receive(duration); checkpoint(position);
+    const item=db.item(id);
+    assert.equal(item.positionMs,expected); assert.ok(item.listenedAt); assert.ok(!item.read);
+  }
+  checkpoint(300000); receive(480000); assert.equal(db.item(id).positionMs,0);
+  // Old clients may already have synchronized a now-ineligible position.
+  db.db.exec(`UPDATE changes SET data=json_set(data,'$.positionMs',120000) WHERE seq=(SELECT seq FROM current WHERE id='${id}'); PRAGMA user_version=1`);
+  const before=db.cursor(); db=fx.reopen();
+  assert.equal(db.item(id).positionMs,0); assert.notEqual(db.cursor(),before);
+  const clean=db.cursor(); db=fx.reopen(); assert.equal(db.cursor(),clean);
+  const [unknown]=episodes('unknown'); db.receive(source,[unknown],{},3000);
+  const play={id:unknown.id,action:'checkpoint',operationId:'measured',positionMs:100000,durationMs:600000};
+  const ack=db.podcast(play); assert.deepEqual(db.podcast(play),ack);
+  assert.equal(db.item(unknown.id).positionMs,100000);
+  assert.equal(db.item(unknown.id).durationMs,600000);
+  assert.throws(()=>db.podcast({...play,operationId:'bad-duration',durationMs:-1}),{status:400});
+});
+
+// @relation(RF-SWT-REC-POD-001, scope=line, role=Test)
 test('independent last-good settings and names, deduplicated placements, same canonical history',t=>{
   const fx=fixture(t); let {db}=fx;
   assert.deepEqual(config(db),{type:'config',id:'config',status:'setup',newsStatus:'setup',podcastStatus:'setup',queueVersion:0});
@@ -114,7 +142,7 @@ test('simultaneous additions coalesce, removal cancels pending, resubscription i
   db.podcast({operationId:'real-listen',id:row(db,'new').id,action:'checkpoint',positionMs:123});
   db.configure(opml()); fx.poll();
   assert.equal(row(db,'new').read,true); assert.equal(row(db,'after-removal').read,true);
-  assert.equal(row(db,'new').positionMs,123); assert.equal(row(db,'new').listenedAt,1000);
+  assert.equal(row(db,'new').positionMs,0); assert.equal(row(db,'new').listenedAt,1000);
   assert.equal(row(db,'new').expiresAt,0);
 });
 
@@ -162,17 +190,17 @@ test('a paginated backlog publishes only baseline state; corrections revoke scop
   assert.equal(db.image(id,first.artwork),'https://publisher.invalid/cover-one.png');
   assert.throws(()=>db.image(id,first.artwork,{id,asset:first.artwork,format:'doc-v1',ref:first.ref}),{status:404});
   assert.throws(()=>db.image(id,first.artwork,{id,asset:first.artwork,ref:'f'.repeat(64)}),{status:404});
-  db.podcast({id,operationId:'listen-correction',action:'checkpoint',positionMs:123});
+  db.podcast({id,operationId:'listen-correction',action:'checkpoint',positionMs:123000,durationMs:600000});
   db.receive(source,episode('-two'),{},3000);
   const corrected=db.item(id);
-  assert.equal(corrected.positionMs,123); assert.equal(corrected.ref,first.ref); assert.equal(corrected.read,false);
+  assert.equal(corrected.positionMs,123000); assert.equal(corrected.ref,first.ref); assert.equal(corrected.read,false);
   assert.notEqual(corrected.audioRef,first.audioRef);
   assert.equal(db.podcastAudio(id).url,'https://publisher.invalid/file-two.mp3');
   assert.throws(()=>db.image(id,first.artwork),{status:404});
   assert.equal(db.image(id,corrected.artwork),'https://publisher.invalid/cover-two.png');
   assert.doesNotMatch(JSON.stringify(corrected),/file-two|cover-two/);
   db.receive(source,feed('<feed><entry><id>new</id><title>No enclosure</title></entry></feed>',url),{},4000);
-  assert.equal(db.item(id).audioRef,''); assert.equal(db.item(id).positionMs,123);
+  assert.equal(db.item(id).audioRef,''); assert.equal(db.item(id).positionMs,123000);
   assert.equal(db.podcastAudio(id),null); assert.deepEqual([...db.podcastCandidates()],[]);
 });
 
@@ -387,7 +415,7 @@ test('versioned Up Next, backward seek, completion and lost acknowledgement acro
   cmd(a,'move','queue-to-end',{queueVersion:4,beforeId:''}); assert.deepEqual(order(),[3,2,1]);
   cmd(a,'checkpoint','playing-first',{positionMs:800});
   fx.clock(2000); cmd(a,'checkpoint','playing-seek',{positionMs:10});
-  assert.equal(db.item(a).positionMs,10); assert.equal(db.item(a).listenedAt,2000); assert.equal(db.item(a).read,false);
+  assert.equal(db.item(a).positionMs,0); assert.equal(db.item(a).listenedAt,2000); assert.equal(db.item(a).read,false);
   const operationId='playing-end', cursor=db.sync().cursor;
   const ack=cmd(a,'complete',operationId);
   assert.deepEqual(ack,{id:a,operationId,action:'complete',accepted:true,cursor:db.sync().cursor,queueVersion:6});

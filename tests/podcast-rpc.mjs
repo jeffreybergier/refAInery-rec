@@ -25,8 +25,8 @@ test('local and protected podcast clients share ordered state and recover the or
   const added=await call(remote,'podcast',enqueue);
   assert.equal(added.queueVersion,1);
   await call(local,'podcast',{...enqueue,operationId:randomUUID(),action:'remove'},409);
-  await call(local,'podcast',{id,operationId:randomUUID(),action:'checkpoint',positionMs:100});
-  assert.equal((await call(remote,`item?id=${id}`)).positionMs,100);
+  await call(local,'podcast',{id,operationId:randomUUID(),action:'checkpoint',positionMs:100000,durationMs:600000});
+  assert.equal((await call(remote,`item?id=${id}`)).positionMs,100000);
   const complete={id,operationId:randomUUID(),action:'complete'};
   const finished=await call(local,'podcast',complete);
   assert.equal(finished.queueVersion,2);
@@ -34,7 +34,7 @@ test('local and protected podcast clients share ordered state and recover the or
   assert.deepEqual(await call(remote,lookup),finished);
   assert.deepEqual(await call(remote,'podcast',complete),finished);
   const {rows}=await call(remote,`sync?cursor=${added.cursor}`);
-  assert.deepEqual(rows.filter(r=>r.id===id).map(r=>[r.positionMs,r.queueIndex]),[[100,1],[0,0]]);
+  assert.deepEqual(rows.filter(r=>r.id===id).map(r=>[r.positionMs,r.queueIndex]),[[100000,1],[0,0]]);
   assert.equal(rows.findLast(r=>r.id===id).expiresAt,0,'replaying a read episode does not renew retention');
   const {audioRef:ref}=episode;
   await call(remote,`audio?id=${id}&ref=${ref}&offset=0&length=1&version=`,undefined,404);

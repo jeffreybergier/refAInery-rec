@@ -126,7 +126,9 @@ test('isolated process dispatches podcast mutations, receipts and audio methods 
   assert.deepEqual((await call('rec.receipt',{operationId})).result,ack);
   ws.send(`{"jsonrpc":"2.0","id":"duplicate","method":"rec.podcast","params":{"id":"${id}","operationId":"wire-duplicate","action":"checkpoint","positionMs":10,"positionMs":11}}`);
   assert.equal((await receive()).error.data.status,400);
-  assert.equal((await call('rec.item',{id})).result.positionMs,300);
+  const {result:history}=await call('rec.item',{id});
+  assert.equal(history.positionMs,0); /* No eligible duration; still record the listen. */
+  assert.ok(history.listenedAt);
   const ref='a'.repeat(64), session='fixture-session';
   assert.equal((await call('rec.audio',{id,ref,offset:0,length:1,version:''})).error.data.status,404);
   assert.deepEqual((await call('rec.play',{id,ref,session,release:true})).result,{id,ref,session,released:true});
