@@ -40,7 +40,11 @@ async function fixture(t, entries = [video]) {
     provider, calls, list, artworkRoot, get ctx() { return ctx; },
     restart: async () => { db.close(); await open(); },
     step: (at, signal) => { clock = at * minute; return art.step({ signal }); },
-    refresh: async () => { ctx.atomic(() => catalog.requestRefresh()); await catalog.step(); },
+    refresh: async () => {
+      // Put a scheduled slot at the current artwork test time.
+      ctx.db.prepare('UPDATE yt_sync SET nextSlot=?').run(clock);
+      await catalog.step();
+    },
     page: (cursor = null) => dispatch('rec.catalog', { cursor }),
     read: id => dispatch('rec.artwork', { id }),
     async published(type = 'video') { return (await this.page()).rows.find(row => row.type === type).artworkId; },

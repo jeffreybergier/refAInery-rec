@@ -95,7 +95,6 @@ async function setupMedia(db,config,state) {
   const dispatch=createMediaDispatch({ctx,catalog,acquisition,library,viewing,artworkRoot,snapshotReady:durations.ready,
     onCommand(action,outcome) {
       if (outcome==='unchanged') return;
-      if (action==='refresh') discovery.wake();
       if (['download','playlist','pause','resume','cancel','retry'].includes(action)) jobs.wake();
     },
   });

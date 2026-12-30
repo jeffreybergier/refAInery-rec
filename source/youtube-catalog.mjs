@@ -80,7 +80,7 @@ function finishFailure(sync, failure, now) {
     // replacement may start fresh; it cannot cancel a provider-directed wait.
     sync.attempts = 0;
     sync.retryAt = null;
-    sync.manualAt = now;
+    sync.regularAt = now;
     return;
   }
   const delay = RETRY_DELAYS[sync.attempts - 1];
@@ -122,19 +122,15 @@ export function createYouTubeCatalog(ctx, { provider }) {
         init.run(CADENCE, at);
         project('youtube-sync', 'youtube', publicSync(read.get()));
       } else change((sync) => {
+        // Discard pre-upgrade client requests. Credential recovery used the
+        // same column but is server work and must survive an upgrade.
+        if (sync.manualAt !== null && AUTH.has(JSON.parse(sync.lastFailure)?.code))
+          sync.regularAt ??= sync.manualAt;
+        sync.manualAt = null;
         if (sync.inFlight) finishFailure(sync, interrupted, at);
         else advanceSlots(sync, at);
       });
     });
-  }
-
-  function requestRefresh() {
-    const sync = change((state) => {
-      const at = now();
-      advanceSlots(state, at);
-      if (!state.inFlight && state.attempts === 0 && state.regularAt === null) state.manualAt ??= at;
-    });
-    return { sync: publicSync(sync) };
   }
 
   async function refresh(signal) {
@@ -168,7 +164,7 @@ export function createYouTubeCatalog(ctx, { provider }) {
           if (state.retryAt !== null) state.retryAt = Math.max(state.retryAt, state.notBefore ?? 0);
           state.inFlight = 1;
           state.lastAttemptAt = at;
-          state.manualAt = state.regularAt = null;
+          state.regularAt = null;
         }));
         admitted = true;
       } });
@@ -189,7 +185,7 @@ export function createYouTubeCatalog(ctx, { provider }) {
           advanceSlots(state, at);
           state.lastFailure = JSON.stringify(failure);
           state.attempts = 0;
-          state.manualAt = state.regularAt = state.retryAt = null;
+          state.regularAt = state.retryAt = null;
           state.notBefore = Math.max(state.nextSlot, state.notBefore ?? 0, failure.retryAt ?? 0);
         }
       }));
@@ -214,7 +210,7 @@ export function createYouTubeCatalog(ctx, { provider }) {
   }
 
   return {
-    recover, requestRefresh,
+    recover,
     status: () => publicSync(read.get()),
     async step({ signal } = {}) {
       if (stepping || signal?.aborted || read.get().inFlight) return;

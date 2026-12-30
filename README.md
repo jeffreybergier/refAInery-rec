@@ -42,7 +42,7 @@ export REFAINERY_STATE_DIR=../private-state
 
 Under the configuration root, create `rec/` mode 0700 and a private `module.key` file containing 32 random bytes encoded as 64 lowercase hexadecimal digits. Use a distinct key; never copy another module’s key. Point `moduleKeyFiles.rec` at the same key in NOC's private routes configuration and restart NOC when idle. No inter-module route grants are needed. `npm start` connects to loopback `REFAINERY_NOC_MODULE_PORT` (default 8001). State lives in `rec/library.sqlite` under the state root. Keep both directories private and run a single instance.
 
-On the workstation the user service is `refainery-rec.service`. Replace either OPML file atomically with an owned UTF-8 file, not a symlink or group/world-writable file. Both are checked between collection rounds; `systemctl --user reload refainery-rec.service` requests an immediate recheck. Open **HELM → REC**. The factory reading room receives library changes automatically. HELM cannot ask REC to fetch feeds, even through global Sync Now.
+On the workstation the user service is `refainery-rec.service`. Replace either OPML file atomically with an owned UTF-8 file, not a symlink or group/world-writable file. Both are checked between collection rounds; `systemctl --user reload refainery-rec.service` requests an immediate recheck. Open **HELM → REC**. The factory reading room receives library changes automatically. HELM cannot ask REC to fetch feeds.
 
 In `rec/settings.json`, set `refreshIntervalMinutes` to an integer from 1 through 1440 (default 15). Edit the source, preview the diff and apply this target. REC reloads the file between collection rounds or on SIGHUP. A change reschedules successful feeds from their last success, not from the edit time. Failures retain their independent backoff and Retry-After deadlines. Missing or invalid settings retain the last valid interval across restarts. Keep `module.key`, `subscriptions.opml` and `podcasts.opml` out of Git.
 
@@ -61,6 +61,8 @@ NOC's `POST /api/rec/podcast` maps to `rec.podcast`, which takes `operationId`, 
 REC records listening history independently of resume eligibility. Across video and podcast content, only items longer than eight minutes with a position strictly inside 10–90% of duration retain a bookmark. Startup republishes corrections for old ineligible positions. HELM derives Up Next from unread episodes of active shows, oldest first; legacy queue mutations and indices remain on the wire for older clients only.
 
 ## YouTube media integration
+
+REC checks YouTube metadata on a four-hour schedule independent of RSS and connected clients. Catalog reads never schedule collection. The former `refresh` control is rejected; REC owns provider retries and throttle deadlines. Explicit downloads, playback history and file operations remain separate.
 
 The REC media wire is defined in the sibling [V1 wire contract](../refAInery-spec/requirements/media-wire.md). RSS cursors and receipts are unchanged. REC uses the same SQLite database, but catalog snapshots and media command receipts are separate. Completed files, incomplete work and artwork live under `rec/media/` in the private state root; `completed` and `work` must be on the same filesystem. The service holds an exclusive state lock and opens media reads only through its existing NOC connection.
 

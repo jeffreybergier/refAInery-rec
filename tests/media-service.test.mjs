@@ -22,7 +22,7 @@ function fixture(db,{now=()=>0,artworkRoot,artwork,artworkTarget=()=>({kind:'vid
   const ctx=db.mediaContext(now);
   const p=(kind,key,value)=>ctx.atomic(()=>ctx.project(kind,key,value));
   const job={id:jobId,videoId,representationId:repId,state:'queued',transferredBytes:0,totalBytes:null,etaMs:null,failure:null,updatedAt:0};
-  const dispatch=createMediaDispatch({ctx,provider:{artwork},catalog:{status:()=>sync,requestRefresh:()=>({sync}),
+  const dispatch=createMediaDispatch({ctx,provider:{artwork},catalog:{status:()=>sync,
     artworkReady:id=>!!artworkTarget(id)},
     acquisition:{accept:()=>{
       ctx.project('job',jobId,job);
@@ -76,19 +76,18 @@ test('receipts are canonical, durable, and separate from RSS; invalid fields and
   const path=join(root,'db');
   let db=new Library(path); t.after(()=>db.close());
   const first=fixture(db);
-  const operationId=randomUUID(), refresh={operationId,action:'refresh',id:null};
-  const result=await first.dispatch('rec.control',refresh);
-  assert.equal(result.outcome,'deferred');
+  const operationId=randomUUID(), request={operationId,action:'download',id:`ytv_${videoId}`};
+  assert.deepEqual(await first.dispatch('rec.control',{operationId,action:'refresh',id:null}),{error:'invalid_request'});
+  const result=await first.dispatch('rec.control',request);
+  assert.equal(result.outcome,'accepted'); assert.equal(result.jobId,`rcj_${jobId}`);
   assert.throws(()=>db.receipt(operationId),{status:404});
   db.close(); db=new Library(path);
   const {dispatch}=fixture(db);
-  assert.deepEqual(await dispatch('rec.control',{id:null,action:'refresh',operationId}),result);
-  assert.deepEqual(await dispatch('rec.control',{...refresh,action:'clear',historyEpoch:0}),{error:'operation_conflict'});
-  assert.deepEqual(await dispatch('rec.control',{...refresh,unexpected:true}),{error:'invalid_request'});
+  assert.deepEqual(await dispatch('rec.control',{id:request.id,action:'download',operationId}),result);
+  assert.deepEqual(await dispatch('rec.control',{...request,id:null,action:'clear',historyEpoch:0}),{error:'operation_conflict'});
+  assert.deepEqual(await dispatch('rec.control',{...request,unexpected:true}),{error:'invalid_request'});
   const download={operationId:randomUUID(),action:'download',id:`ytv_${videoId}`};
-  const accepted=await dispatch('rec.control',download);
-  assert.equal(accepted.outcome,'accepted'); assert.equal(accepted.jobId,`rcj_${jobId}`);
-  assert.equal((await dispatch('rec.control',{...download,operationId:randomUUID()})).outcome,'unchanged');
+  assert.equal((await dispatch('rec.control',download)).outcome,'unchanged');
   const view={...download,operationId:randomUUID(),action:'view',event:'start',playId:randomUUID(),baseVersion:0,historyEpoch:0,positionMs:100000,durationMs:null};
   assert.deepEqual(await dispatch('rec.control',view),{error:'invalid_request'});
   assert.equal((await dispatch('rec.control',{...view,playId:view.operationId})).viewVersion,1);

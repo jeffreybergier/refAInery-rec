@@ -74,7 +74,7 @@ function fixture(t, { durable = false } = {}) {
   t.after(() => { db.close(); if (root) rmSync(root, { recursive: true, force: true }); });
   return {
     provider, attempts, changes, faults, get worker() { return worker; },
-    request: () => atomic(() => worker.requestRefresh()).sync,
+    legacyRequest: () => db.prepare('UPDATE yt_sync SET manualAt=?').run(clock),
     advance(minutes) { clock += time(minutes); },
     step: async (at, signal) => { clock = time(at); await worker.step({ signal }); },
     result: (...playlists) => { provider.result = async () => ({ playlists }); },
@@ -106,18 +106,18 @@ function fixture(t, { durable = false } = {}) {
 }
 
 // @relation(RF-SWT-MEDIA-REC-004, scope=line, role=Test)
-test('first boot, manual refresh, fixed slots and overdue restart run metadata only', async (t) => {
+test('first boot, retired client requests, fixed slots and overdue restart run metadata only', async (t) => {
   const f = fixture(t, { durable: true });
   assert.deepEqual(f.worker.status(), { state: 'idle', retryPending: false, lastAttemptAt: null,
     lastSuccessAt: null, lastFailure: null, nextEligibleAt: time(noon) });
   await f.step(noon);
   await f.step(780);
   f.result(list([]));
-  assert.equal(f.request().nextEligibleAt, time(780));
+  f.legacyRequest();
   assert.deepEqual(f.attempts, [720]);
   f.restart(780);
   await f.step(780);
-  assert.deepEqual(f.worker.snapshot(playlistId()), []);
+  assert.equal(f.worker.status().nextEligibleAt, time(960));
   await f.step(959);
   await f.step(960);
   await f.step(1200);
@@ -125,7 +125,7 @@ test('first boot, manual refresh, fixed slots and overdue restart run metadata o
   await f.step(1960);
   await f.step(1960);
   assert.equal(f.worker.status().nextEligibleAt, time(2160));
-  assert.deepEqual(f.attempts, [720, 780, 960, 1200, 1960]);
+  assert.deepEqual(f.attempts, [720, 960, 1200, 1960]);
   assert.equal(f.changes.filter((c) => c.kind === 'playlist').length, 1);
 });
 
@@ -151,8 +151,7 @@ test('canonical collection kinds, A/B/A, placeholders and fixed snapshots surviv
   const art = id('artwork', 'playlist', playlistId(), 'list-v1');
   assert.deepEqual(f.worker.artworkTarget(art), { kind: 'playlist', key: 'list-v1' });
   f.result(list([secondA, { ...b, availability: 'private' }, firstA], { title: 'Renamed' }));
-  f.request();
-  await f.step(721);
+  await f.step(960);
   assert.deepEqual(f.worker.snapshot(playlistId()).map((x) => x.id), [original[3].id, original[1].id, original[0].id]);
   assert.deepEqual(original.map((x) => x.ordinal), [0, 1, 2, 3]);
   assert.equal(f.worker.source(videoId(B)).availability, 'private');
@@ -161,8 +160,7 @@ test('canonical collection kinds, A/B/A, placeholders and fixed snapshots surviv
   assert.ok(f.changes.some((c) => c.kind === 'entry' && c.key === original[2].id && c.value === null));
   assert.ok(f.changes.some((c) => c.kind === 'playlist' && c.key === playlistId('liked-videos') && c.value === null));
   f.result();
-  f.request();
-  await f.step(722);
+  await f.step(1200);
   assert.equal(f.worker.snapshot(playlistId()), null);
   assert.deepEqual(f.worker.source(videoId(B)), { videoKey: B, availability: 'private' });
   assert.equal(f.worker.video(videoId()).id, videoId());
@@ -182,8 +180,7 @@ test('new flat-list videos have stable, scoped thumbnail targets without fetchin
   assert.deepEqual(f.worker.artworkTarget(b), { kind: 'video', key: 'thumbnail:mq:v1', videoKey: B });
   assert.ok(!JSON.stringify(f.changes).includes(A));
   f.result(list([entry(B, { availability: 'restricted' }), entry(A, { occurrenceKey: 'p:2', title: 'New title' })]));
-  f.request();
-  await f.step(721);
+  await f.step(960);
   assert.equal(f.worker.video(videoId(A)).artworkId, a);
   assert.equal(f.worker.video(videoId(B)).artworkId, null);
   assert.equal(f.worker.artworkTarget(b), null);
@@ -205,14 +202,12 @@ test('sparse video fields preserve known facts and scoped, revocable artwork', a
   assert.ok(!JSON.stringify(f.changes).includes('sentinel'));
   assert.deepEqual(f.worker.artworkTarget(art), { kind: 'video', key: 'version-1' });
   f.result(list([entry(A, { availability: 'unknown' })]));
-  f.request();
-  await f.step(721);
+  await f.step(960);
   assert.equal(f.worker.video(videoId()).artworkId, art);
   assert.equal(f.worker.video(videoId()).publishedAt, '2024-02-29');
   assert.equal(f.worker.video(videoId()).availability, 'available');
   f.result(list([entry(A, { availability: 'deleted' })]));
-  f.request();
-  await f.step(722);
+  await f.step(1200);
   assert.equal(f.worker.artworkTarget(art), null);
   assert.equal(f.worker.video(videoId()).artworkId, null);
 });
@@ -225,16 +220,15 @@ test('failed and malformed discovery never publish candidate membership, but con
   const saved = f.worker.snapshot(playlistId());
   const prior = f.changes.length;
   f.provider.result = async () => { throw reject('pagination'); };
-  f.request();
-  await f.step(721);
+  await f.step(960);
   assert.deepEqual(f.worker.status().lastFailure, failure('pagination'));
   f.result(list([entry(), entry(B)])); // duplicate occurrence key is not a complete snapshot
-  await f.step(726);
+  await f.step(965);
   assert.deepEqual(f.worker.status().lastFailure, failure('incomplete'));
   assert.deepEqual(f.worker.snapshot(playlistId()), saved);
   assert.ok(f.changes.slice(prior).every((c) => c.kind === 'youtube-sync'));
   f.result(list([]));
-  await f.step(736);
+  await f.step(975);
   assert.deepEqual(f.worker.snapshot(playlistId()), []);
   assert.ok(f.changes.some((c) => c.key === saved[0].id && c.value === null));
   assert.equal(f.worker.status().state, 'current');
@@ -248,7 +242,7 @@ test('slow failures and late polling do not shift the initial +5/+15/+30 deadlin
   assert.equal(f.worker.status().nextEligibleAt, time(725));
   f.restart(724);
   await f.step(726);
-  assert.equal(f.request().nextEligibleAt, time(735));
+  assert.equal(f.worker.status().nextEligibleAt, time(735));
   await f.step(734);
   await f.step(735);
   assert.equal(f.worker.status().nextEligibleAt, time(750));
@@ -270,20 +264,18 @@ test('an overrun makes the missed retry eligible without moving later deadlines'
 });
 
 // @relation(RF-SWT-MEDIA-REC-028, scope=line, role=Test)
-test('one persisted 5/10/15-minute budget survives manual requests and exhaustion', async (t) => {
+test('one persisted 5/10/15-minute budget survives restart and exhaustion', async (t) => {
   const f = fixture(t, { durable: true });
   f.provider.result = async () => { throw reject('network'); };
   await f.step(720);
   assert.equal(f.worker.status().nextEligibleAt, time(725));
   f.restart(722);
-  assert.equal(f.request().retryPending, true);
-  assert.equal(f.request().nextEligibleAt, time(725));
+  assert.equal(f.worker.status().retryPending, true);
+  assert.equal(f.worker.status().nextEligibleAt, time(725));
   for (const at of [724, 725, 734, 735, 749, 750]) await f.step(at);
   assert.equal(f.worker.status().retryPending, false);
   assert.equal(f.worker.status().nextEligibleAt, time(960));
   f.restart(751);
-  f.request();
-  f.request();
   await f.step(959);
   f.result();
   await f.step(960);
@@ -292,7 +284,7 @@ test('one persisted 5/10/15-minute budget survives manual requests and exhaustio
 });
 
 // @relation(RF-SWT-MEDIA-REC-004, RF-SWT-MEDIA-REC-028, scope=line, role=Test)
-test('manual and scheduled steps join one in-flight attempt; success cancels retries', async (t) => {
+test('overlapping scheduler steps join one in-flight attempt; success cancels retries', async (t) => {
   const f = fixture(t);
   f.provider.result = async () => { throw reject('transient'); };
   await f.step(720);
@@ -302,8 +294,7 @@ test('manual and scheduled steps join one in-flight attempt; success cancels ret
   f.provider.result = () => { admitted.resolve(); return result.promise; };
   const active = f.step(735);
   await admitted.promise;
-  assert.equal(f.request().state, 'refreshing');
-  assert.equal(f.request().state, 'refreshing');
+  assert.equal(f.worker.status().state, 'refreshing');
   await f.step(735);
   result.resolve({ playlists: [] });
   await active;
@@ -322,7 +313,6 @@ test('long provider throttle extends retry wait and consumes a regular slot insi
   await f.step(720);
   f.restart(725);
   await f.step(960);
-  f.request();
   assert.equal(f.worker.status().nextEligibleAt, time(970));
   f.provider.block = null;
   f.provider.result = async () => { throw reject('network'); };
@@ -336,7 +326,7 @@ test('pre-admission gate spends no attempts and coalesces regular work until cre
   const f = fixture(t, { durable: true });
   f.provider.block = failure('auth_missing');
   await f.step(720);
-  assert.equal(f.request().nextEligibleAt, null);
+  assert.equal(f.worker.status().nextEligibleAt, null);
   f.restart(960);
   await f.step(960);
   assert.equal(f.worker.status().lastAttemptAt, null);
@@ -360,19 +350,17 @@ test('rejected credentials suspend catalog work across restart and are rechecked
     f.provider.block = failure('auth_rejected');
     throw reject('auth_rejected');
   };
-  f.request();
-  await f.step(721);
-  assert.deepEqual(f.worker.status().lastFailure, failure('auth_rejected'));
-  f.restart(725);
-  f.request();
   await f.step(960);
+  assert.deepEqual(f.worker.status().lastFailure, failure('auth_rejected'));
+  f.restart(961);
+  await f.step(961);
   assert.equal(f.worker.status().nextEligibleAt, null);
   assert.equal(f.worker.snapshot(playlistId()).length, 1);
-  assert.deepEqual(f.attempts, [720, 721]);
+  assert.deepEqual(f.attempts, [720, 960]);
   f.provider.block = null;
   f.result(list([]));
-  await f.step(961);
-  assert.deepEqual(f.attempts, [720, 721, 961]);
+  await f.step(962);
+  assert.deepEqual(f.attempts, [720, 960, 962]);
   assert.deepEqual(f.worker.snapshot(playlistId()), []);
   assert.ok(!JSON.stringify(f.changes).includes('diagnostic sentinel'));
 });
@@ -402,16 +390,16 @@ test('reopening after admission spends the interrupted retry; abort after admiss
 });
 
 // @relation(RF-SWT-MEDIA-REC-004, scope=line, role=Test)
-test('manual intent arriving during an idle credential poll is not lost', async (t) => {
+test('reading status during an idle credential poll cannot start discovery', async (t) => {
   const f = fixture(t);
   await f.step(720);
   const gate = Promise.withResolvers();
   f.provider.status = () => gate.promise;
   const active = f.step(800);
-  assert.equal(f.request().nextEligibleAt, time(800));
+  assert.equal(f.worker.status().nextEligibleAt, time(960));
   gate.resolve({ block: null });
   await active;
-  assert.deepEqual(f.attempts, [720, 800]);
+  assert.deepEqual(f.attempts, [720]);
   assert.equal(f.worker.status().nextEligibleAt, time(960));
 });
 
@@ -423,13 +411,12 @@ test('projection failure rolls back membership, tombstones and success together'
   const saved = f.worker.snapshot(playlistId());
   const prior = f.changes.length;
   f.result(list([entry(B, { occurrenceKey: 'p:new' })]));
-  f.request();
   f.faults.project = (kind) => { if (kind === 'video') throw new Error('projection write failed'); };
-  await assert.rejects(f.step(721), /projection write failed/);
+  await assert.rejects(f.step(960), /projection write failed/);
   assert.deepEqual(f.worker.snapshot(playlistId()), saved);
   assert.equal(f.worker.video(videoId(B)), null);
   assert.equal(f.worker.status().lastSuccessAt, time(720));
-  assert.equal(f.worker.status().nextEligibleAt, time(726));
+  assert.equal(f.worker.status().nextEligibleAt, time(965));
   assert.ok(f.changes.slice(prior).every((c) => c.kind === 'youtube-sync'));
 });
 

@@ -126,7 +126,7 @@ function catalogPages({db,now},catalog,library,snapshotReady) {
 
 const jobActions=['pause','resume','cancel','retry'];
 const targets={download:'video',playlist:'playlist',pause:'job',resume:'job',cancel:'job',retry:'job',remove:'representation',
-  view:'video',forget:'history',refresh:null,clear:null};
+  view:'video',forget:'history',clear:null};
 const extras={remove:['revision'],view:['event','playId','baseVersion','historyEpoch','positionMs','durationMs'],
   clear:['historyEpoch'],forget:['historyEpoch']};
 function command(p) {
@@ -149,7 +149,7 @@ function command(p) {
 }
 
 // @relation(RF-SW-MEDIA-REC-014, RF-SW-MEDIA-REC-017, RF-SW-MEDIA-REC-027, scope=range_start, role=Implementation)
-function commands({db,atomic,now},{catalog,acquisition,library,viewing,onCommand=()=>{}}) {
+function commands({db,atomic},{acquisition,library,viewing,onCommand=()=>{}}) {
   const old=db.prepare('SELECT payload,result FROM media_receipts WHERE op=?');
   const save=db.prepare('INSERT INTO media_receipts VALUES(?,?,?)');
   const head=db.prepare('SELECT coalesce(max(seq),0) AS seq FROM media_changes');
@@ -163,11 +163,7 @@ function commands({db,atomic,now},{catalog,acquisition,library,viewing,onCommand
       const existing=old.get(operationId);
       if (existing) return existing.payload===payload ? JSON.parse(existing.result) : {error:'operation_conflict'};
       const reply={operationId,action,id,outcome:'accepted',jobId:null,viewVersion:null,historyEpoch:null};
-      if (action==='refresh') {
-        const {sync}=catalog.requestRefresh();
-        if (sync.state==='blocked' || sync.state==='incomplete' && sync.nextEligibleAt>now()) reply.outcome='deferred';
-        else if (sync.state==='refreshing') reply.outcome='unchanged';
-      } else if (action==='download' || action==='playlist') {
+      if (action==='download' || action==='playlist') {
         const before=head.get().seq;
         const {entries}=acquisition.accept({target:{kind:targets[action],id:target}});
         if (action==='download') reply.jobId=encode('job',entries[0]?.jobId);
