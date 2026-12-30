@@ -95,7 +95,7 @@ async function setupMedia(db,config,state) {
       if (['download','playlist','pause','resume','cancel','retry'].includes(action)) jobs.wake();
     },
   });
-  return {discovery,jobs,dispatch};
+  return {discovery,jobs,dispatch,library};
 }
 // @relation(RF-SW-MEDIA-REC-004, RF-SW-MEDIA-REC-010, scope=range_end)
 
@@ -151,6 +151,18 @@ async function run() {
     };
     // @relation(RF-SW-REC-002, scope=range_end)
     process.on('SIGHUP',hup);
+    async function storage(p,purge) {
+      demand(p && typeof p==='object' && !Array.isArray(p) && (purge ?
+        Object.keys(p).length===2 && ['podcasts','youtube'].includes(p.category) &&
+        typeof p.basis==='string' && /^[a-f0-9]{64}$/.test(p.basis) : !Object.keys(p).length));
+      const podcasts=await audio.storage(p.category==='podcasts' ? p.basis : undefined);
+      const youtube=runtime.library.storage(p.category==='youtube' ? p.basis : undefined);
+      const {news}=db.db.prepare(`SELECT coalesce(sum(length(CAST(body AS BLOB))),0) news FROM bodies
+        WHERE ref IN (SELECT json_extract(data,'$.ref') FROM library_items JOIN current USING(id) JOIN changes USING(seq)
+          WHERE source IN (SELECT sources.id FROM sources JOIN current USING(id) JOIN changes USING(seq)
+            WHERE coalesce(json_extract(data,'$.newsKnown'),1)))`).get();
+      return {news,podcasts:podcasts.bytes,youtube:youtube.bytes,audioBasis:podcasts.basis,videoBasis:youtube.basis};
+    }
     function dispatch(method,p,deliverySignal) {
       switch (method) {
         case 'rec.sync': return db.sync(p.cursor,p);
@@ -158,6 +170,7 @@ async function run() {
         case 'rec.item': return db.item(p.id);
         case 'rec.media': return media(db,p);
         case 'rec.read': return db.read(p);
+        case 'rec.storage': case 'rec.purge': return storage(p,method==='rec.purge');
         // @relation(RF-SW-REC-POD-004, scope=line, role=Implementation)
         case 'rec.podcast': return db.podcast(p);
         case 'rec.receipt': return db.receipt(p.operationId);

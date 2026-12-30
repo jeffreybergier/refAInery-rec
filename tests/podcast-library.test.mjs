@@ -24,6 +24,24 @@ function fixture(t) {
   return { get db(){return db;}, file, clock(value){now=value;}, reopen(){db.close(); return db=new Library(file,()=>now);},
     poll(...ids){ db.receive(db.due(Number.MAX_SAFE_INTEGER)[0],episodes(...ids),{etag:'"good"'},now); } };
 }
+test('collection marks share one flag, preserve progress and fence the displayed revision',t=>{
+  const fx=fixture(t), {db}=fx;
+  db.configure(opml(),'podcast'); fx.poll(); fx.poll('one','two');
+  const [id,other]=ids('one','two');
+  db.podcast({id,operationId:'progress-1',action:'checkpoint',positionMs:120000,durationMs:600000});
+  const mark=(scope,read,operationId)=>({scope,read,operationId,cursor:db.cursor()});
+  const partial=mark('podcast-progress',true,'progress-2');
+  const stale=mark('podcast-all',true,'progress-3');
+  assert.deepEqual(db.read(partial),db.read(partial));
+  assert.ok(db.item(id).read && !db.item(other).read);
+  assert.throws(()=>db.read(stale),{status:409});
+  db.read(mark('podcast-all',true,'progress-4'));
+  assert.ok(db.item(other).read);
+  db.read(mark(source.id,false,'progress-5'));
+  assert.ok(!db.item(id).read && !db.item(other).read);
+  assert.equal(db.item(id).positionMs,120000);
+  assert.throws(()=>db.read(mark('news-all',true,'progress-6')),{status:404});
+});
 const config=db=>db.get('config');
 const state=db=>db.get(source.id);
 const row=(db,name)=>db.item(episodes(name)[0].id);

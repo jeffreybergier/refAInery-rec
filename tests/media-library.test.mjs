@@ -22,6 +22,17 @@ async function fixture(t) {
   return {ctx,library,publish,file,completedRoot,workRoot};
 }
 
+test('storage purge is limited to the confirmed set of completed videos',async t=>{
+  const {library,publish,file}=await fixture(t);
+  const empty=library.storage();
+  await writeFile(file,'data'); const rep=await publish(()=>{});
+  const saved=library.storage(); assert.equal(saved.bytes,4);
+  assert.throws(()=>library.storage(empty.basis),{status:409});
+  assert.ok(library.stat(rep.id));
+  assert.equal(library.storage(saved.basis).bytes,0);
+  assert.equal(library.stat(rep.id),null);
+});
+
 // @relation(RF-SWT-MEDIA-REC-016, scope=line, role=Test)
 test('rolled-back publication is invisible; recovery removes orphan files and detects corrupt backing bytes',async t=>{
   const {library,publish,file,completedRoot}=await fixture(t);

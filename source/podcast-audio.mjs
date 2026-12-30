@@ -1,4 +1,5 @@
 import { constants } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { lstat, open, opendir, rename, statfs as diskSpace, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { untilAbort } from './collector.mjs';
@@ -34,7 +35,7 @@ export function createPodcastAudio(db,{root,signal,now=Date.now,resolve,get,stat
     const record=db.podcastAudio(entry.id);
     return record?.ref===entry.ref ? record : null;
   }
-  const automatic=record=>Boolean(record?.active && record.eligible);
+  const automatic=record=>Boolean(record?.active && record.eligible && !record.suppressed);
   const retained=record=>Boolean(record?.active && (record.eligible || record.expiresAt>now()));
   const sameLifetime=(entry,record)=>record && entry.generation===record.generation;
   function expirePins(entry) {
@@ -284,6 +285,24 @@ export function createPodcastAudio(db,{root,signal,now=Date.now,resolve,get,stat
       entries.clear(); sessions=0;
     })();
   }
-  return {step,close,request};
+  async function storage(basis) {
+    await openCache();
+    const saved=[...entries.values()].filter(e=>e.file && !e.file.discard && !e.cleaning);
+    const revisions=saved.map(e=>e.key+':'+e.file.version).sort();
+    const current=createHash('sha256').update(JSON.stringify(revisions)).digest('hex');
+    if (basis===undefined) return {bytes:saved.reduce((n,e)=>n+e.file.size,0),basis:current};
+    demand(current===basis,409);
+    for (const e of saved) {
+      expirePins(e);
+      demand(!e.pins.size && !e.readers && !e.running,409);
+    }
+    // Suppression is local to this server copy, not a change to read state
+    // or to the retention policy for already downloaded clients.
+    for (const e of saved) db.podcasts.suppress(e);
+    for (const e of saved) e.file.discard=true;
+    for (const e of saved) { await prune(e); forget(e); }
+    return storage();
+  }
+  return {step,close,request,storage};
 }
 // @relation(RF-SW-REC-POD-002, RF-SW-REC-POD-003, scope=range_end)

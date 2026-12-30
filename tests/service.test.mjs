@@ -97,7 +97,7 @@ test('isolated process dispatches podcast mutations, receipts and audio methods 
   const opml='<opml><body><outline xmlUrl="https://fixture.invalid/"/></body></opml>';
   const [source]=subscriptions(opml), [item]=feed('<feed><entry><id>fixture</id><title>Episode</title></entry></feed>',source.url);
   const newsOpml=opml.replace('fixture.invalid','news.invalid'), [news]=subscriptions(newsOpml);
-  const [newsItem]=feed(`<rss><channel><item><guid>news-audio</guid><title>News audio</title>
+  const [newsItem]=feed(`<rss><channel><item><guid>news-audio</guid><title>News audio</title><description>Storage fixture</description>
     <enclosure url="http://127.0.0.1/episode.wav" type="audio/wav" length="124"/>
     </item></channel></rss>`,news.url); // No network even if the destination guard is reached.
   writeFileSync(join(config,'podcasts.opml'),opml);
@@ -120,6 +120,13 @@ test('isolated process dispatches podcast mutations, receipts and audio methods 
   const send=msg=>ws.send(JSON.stringify({jsonrpc:'2.0',...msg}));
   send({id:(await receive()).id,result:{registered:true}});
   async function call(method,params) { send({method,id:method,params}); return receive(); }
+  const {result:usage,error}=await call('rec.storage',{});
+  assert.equal(error,undefined);
+  assert.ok(usage.news>0,JSON.stringify(usage));
+  assert.equal(usage.podcasts,0); assert.equal(usage.youtube,0);
+  assert.equal((await call('rec.purge',{category:'news',basis:usage.audioBasis})).error.data.status,400);
+  assert.deepEqual((await call('rec.purge',{category:'youtube',basis:usage.videoBasis})).result,usage);
+  assert.deepEqual((await call('rec.purge',{category:'podcasts',basis:usage.audioBasis})).result,usage);
   const operationId='wire-resume', id=item.id;
   const {result:ack}=await call('rec.podcast',{operationId,id,action:'checkpoint',positionMs:300});
   assert.equal(ack?.accepted,true); assert.equal(ack.action,'checkpoint');

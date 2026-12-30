@@ -35,7 +35,7 @@ async function fixture(t,get,options={},record={}) {
   t.after(()=>rm(root,{recursive:true,force:true}));
   const entries=new Map([[id,{id,ref,url:'https://audio.example/ep',mime:'audio/wav',bytes:124,
     eligible:true,active:true,expiresAt:0,generation:0,...record}]]);
-  const db={podcastAudio:id=>entries.get(id),*podcastCandidates(){
+  const db={podcasts:{suppress:record=>{ entries.get(record.id).suppressed=true; }},podcastAudio:id=>entries.get(id),*podcastCandidates(){
     for(const item of entries.values()) if(item.eligible) yield item;
   }};
   let time=1000;
@@ -51,6 +51,21 @@ async function fixture(t,get,options={},record={}) {
 }
 
 // @relation(RF-SWT-REC-POD-002, scope=range_start, role=Test)
+test('purge checks the confirmed set, skips playback pins and prevents automatic refill',async t=>{
+  let gets=0;
+  const {audio,ready,root}=await fixture(t,()=>{gets++;return response(wav());});
+  const empty=await audio.storage();
+  await audio.step(); await ready();
+  await assert.rejects(audio.storage(empty.basis),{status:409});
+  const saved=await audio.storage(); assert.equal(saved.bytes,wav().length);
+  await ready('rec.play',{...args,session});
+  await assert.rejects(audio.storage(saved.basis),{status:409});
+  await audio.request('rec.play',{id,ref,session,release:true});
+  assert.equal((await audio.storage(saved.basis)).bytes,0);
+  await audio.step();assert.equal(gets,1);assert.deepEqual(await readdir(root),[]);
+  await ready('rec.play',{...args,session});assert.equal(gets,2);
+});
+
 test('only step starts automatic work, and serves exact validated versioned chunks',async t=>{
   const bytes=wav(); let calls=0;
   const {audio,ready,root}=await fixture(t,()=>{calls++;return response(bytes);});

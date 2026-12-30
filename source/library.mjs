@@ -380,7 +380,8 @@ export class Library {
     const {operationId,id,scope,cursor,read}=p;
     const bulk=scope!==undefined;
     demand(typeof read==='boolean' && (bulk ?
-      identifier(scope) && typeof cursor==='string' && cursor.length<=128 && read && id===undefined :
+      (identifier(scope) || ['news-all','podcast-all','podcast-progress'].includes(scope)) &&
+        typeof cursor==='string' && cursor.length<=128 && id===undefined :
       identifier(id) && cursor===undefined));
     demand(Object.keys(p).length===(bulk?4:3));
     return this.mutate(operationId,{operationId,id,scope,cursor,read},()=>{
@@ -389,7 +390,7 @@ export class Library {
         demand(cursor===this.cursor(),409);
         const ids=scopeSources(this,scope);
         demand(ids.length,404);
-        for (const source of ids) this.podcasts.markSourceRead(source,now);
+        for (const source of ids) this.podcasts.markSourceRead(source,now,false,read,scope==='podcast-progress');
       } else this.put(this.podcasts.readState(this.item(id),read,now));
       return {operationId,id:id ?? scope,read,accepted:true,cursor:this.cursor()};
     });

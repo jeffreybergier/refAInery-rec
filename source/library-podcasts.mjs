@@ -24,18 +24,20 @@ export class PodcastState {
       CREATE INDEX IF NOT EXISTS library_items_source ON library_items(source);
       CREATE INDEX IF NOT EXISTS library_items_unread ON library_items(source,id) WHERE read=0;
       CREATE INDEX IF NOT EXISTS library_items_eligible ON library_items(source,id) WHERE eligible=1;
+      CREATE TABLE IF NOT EXISTS podcast_purged(id TEXT PRIMARY KEY,ref TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS podcast_lifetimes(source TEXT PRIMARY KEY,generation INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS podcast_queue(id TEXT PRIMARY KEY,ordinal INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS podcast_queue_order ON podcast_queue(ordinal);`);
     this.index=db.prepare(`INSERT INTO library_items VALUES(?,?,?,?,coalesce(?,''),coalesce(?,''))
       ON CONFLICT(id) DO UPDATE SET read=excluded.read,eligible=excluded.eligible,
       audio_url=coalesce(?,audio_url),artwork_url=coalesce(?,artwork_url)`);
-    this.unread=db.prepare(`SELECT data FROM library_items JOIN current USING(id) JOIN changes USING(seq)
-      WHERE library_items.source=? AND library_items.read=0`);
+    this.byRead=[0,1].map(flag=>db.prepare(`SELECT data FROM library_items JOIN current USING(id) JOIN changes USING(seq)
+      WHERE library_items.source=? AND library_items.read=${flag}`));
     this.retention=db.prepare(`SELECT data FROM library_items JOIN current USING(id) JOIN changes USING(seq)
       WHERE library_items.source=? AND (library_items.eligible=1 OR json_extract(data,'$.expiresAt')>0)`);
     this.advanceLifetime=db.prepare(`INSERT INTO podcast_lifetimes VALUES(?,1)
       ON CONFLICT(source) DO UPDATE SET generation=generation+1`);
+    this.purged=db.prepare('SELECT 1 FROM podcast_purged WHERE id=? AND ref=?');
     this.generation=db.prepare('SELECT generation FROM podcast_lifetimes WHERE source=?');
     this.pending=db.prepare('SELECT 1 FROM pending_memberships WHERE source=? AND collection=?');
     this.audioById=db.prepare(`SELECT data,audio_url FROM library_items JOIN current USING(id) JOIN changes USING(seq)
@@ -59,8 +61,12 @@ export class PodcastState {
     return {...item,read,readAt:read ? now : 0,expiresAt:read && active ? now+day : 0,
       eligible:!read && !!item.audioRef && active};
   }
-  markSourceRead(source,now,baseline=false) {
-    for (const {data} of this.unread.all(source)) this.lib.put(this.readState(JSON.parse(data),true,now,baseline));
+  markSourceRead(source,now,baseline=false,read=true,progressOnly=false) {
+    for (const {data} of this.byRead[read?0:1].all(source)) {
+      const item=JSON.parse(data);
+      if (!progressOnly || bookmarkEligible(item.positionMs,item.durationMs))
+        this.lib.put(this.readState(item,read,now,baseline));
+    }
   }
   resetLifetime(source) {
     // Placement changes fence cached bytes and deadlines, even if the
@@ -68,12 +74,16 @@ export class PodcastState {
     this.advanceLifetime.run(source);
     for (const {data} of this.retention.all(source)) this.lib.put({...JSON.parse(data),eligible:false,expiresAt:0});
   }
+  suppress({id,ref}) {
+    this.lib.db.prepare('INSERT OR REPLACE INTO podcast_purged VALUES(?,?)').run(id,ref);
+  }
   audio(row) {
     const item=JSON.parse(row.data), source=this.lib.get(item.source);
     // Detecting an enclosure does not grant publisher access. History retains
     // explicit replay authorization after the last Podcasts placement is removed.
     if (!source?.podcastKnown) return null;
     return {id:item.id,ref:item.audioRef,url:row.audio_url,mime:item.audioMime,bytes:item.audioBytes,
+      ...(this.purged.get(item.id,item.audioRef) && {suppressed:true}),
       eligible:item.eligible,expiresAt:item.expiresAt,active:source.podcastActive,
       generation:this.generation.get(item.source)?.generation ?? 0};
   }

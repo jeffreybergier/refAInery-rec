@@ -185,7 +185,17 @@ export function createMediaLibrary({db,atomic,now,project},{completedRoot,workRo
     select(representationId,revision);
     return {rep:representation(row),offset,bytes};
   }
-  return { recover, publish, remove, read,
+  // Bind a destructive request to the exact representation revisions shown,
+  // not to a count or byte total that a replacement could also satisfy.
+  function storage(basis) {
+    const rows=db.prepare('SELECT id,revision,bytes FROM media_rep ORDER BY id').all();
+    const current=createHash('sha256').update(JSON.stringify(rows)).digest('hex');
+    if (basis===undefined) return {bytes:rows.reduce((sum,r)=>sum+r.bytes,0),basis:current};
+    demand(current===basis && !reads,409);
+    atomic(()=>{ for (const {id,revision} of rows) remove({representationId:id,revision}); });
+    return storage();
+  }
+  return { recover, publish, remove, read, storage,
     find:videoId=>representation(byVideo.get(videoId)), stat:id=>representation(byId.get(id)),
     async usage() {
       const [completedBytes,incompleteBytes]=await Promise.all([diskBytes(completedRoot,false),diskBytes(workRoot,true)]);

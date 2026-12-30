@@ -93,7 +93,10 @@ function activeSources(lib) {
     .map(({data})=>JSON.parse(data));
 }
 export function scopeSources(lib,scope) {
-  return activeSources(lib).filter(s=>s.id===scope || s.folders.some(f=>f.id===scope) ||
-    s.podcastFolders.some(f=>f.id===scope)).map(s=>s.id);
+  return activeSources(lib).filter(s=>{
+    if (scope==='news-all') return s.newsActive;
+    if (scope==='podcast-all' || scope==='podcast-progress') return s.podcastActive;
+    return s.id===scope || s.folders.some(f=>f.id===scope) || s.podcastFolders.some(f=>f.id===scope);
+  }).map(s=>s.id);
 }
 // @relation(RF-SW-REC-002, RF-SW-REC-011, RF-SW-REC-013, scope=range_end)
