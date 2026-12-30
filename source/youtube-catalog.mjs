@@ -13,8 +13,16 @@ const interrupted = { code: 'interrupted', retryAt: null };
 const gateFailure = ({ code }) => AUTH.has(code) || code === 'throttled';
 
 export function migrate(db, fromVersion) {
+  if (fromVersion !== 0 && fromVersion !== 1) throw new Error('Unsupported YouTube catalog schema version');
+  // Additive to V1: existing private artwork IDs are the stable retry keys.
+  db.exec(`CREATE TABLE IF NOT EXISTS yt_artwork (
+    id TEXT PRIMARY KEY CHECK (length(id)=64 AND id NOT GLOB '*[^0-9a-f]*'),
+    state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending','ready','failed')),
+    failures INTEGER NOT NULL DEFAULT 0 CHECK (failures BETWEEN 0 AND 4),
+    retryAt INTEGER DEFAULT 0, reason TEXT, failedAt INTEGER
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS yt_artwork_due ON yt_artwork(retryAt, id) WHERE state='pending'`);
   if (fromVersion === 1) return;
-  if (fromVersion !== 0) throw new Error('Unsupported YouTube catalog schema version');
   db.exec(`CREATE TABLE yt_sync (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     cadence INTEGER NOT NULL CHECK (cadence = ${CADENCE}), nextSlot INTEGER NOT NULL,
@@ -214,6 +222,7 @@ export function createYouTubeCatalog(ctx, { provider }) {
       try { await refresh(signal); } finally { stepping = false; }
     },
     video: records.video, source: records.source, snapshot: records.snapshot, artworkTarget: records.artworkTarget,
+    projectArtwork: records.projectArtwork, artworkReady: records.artworkReady,
   };
 }
 // @relation(RF-SW-MEDIA-REC-004, RF-SW-MEDIA-REC-007, RF-SW-MEDIA-REC-024, RF-SW-MEDIA-REC-028, scope=range_end)

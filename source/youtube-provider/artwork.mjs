@@ -190,9 +190,19 @@ export async function fetchRaster(url, signal, { lookup = dnsLookup, request = h
         headers: { accept: 'image/png, image/jpeg', 'accept-encoding': 'identity' },
       }, (res) => {
         res.on('error', reject);
-        if (res.statusCode === 429) { res.destroy(); reject(throttle(now(), res.headers['retry-after'])); return; }
-        if (res.statusCode !== 200 || Number(res.headers['content-length']) > LIMIT || res.headers['content-encoding']) {
+        if (res.statusCode === 429 || (res.statusCode === 503 && res.headers['retry-after'])) {
+          res.destroy(); reject(throttle(now(), res.headers['retry-after'])); return;
+        }
+        if (res.statusCode === 404 || res.statusCode === 410) {
+          res.destroy(); reject(new ProviderError('artwork_missing')); return;
+        }
+        const mime = res.headers['content-type']?.split(';')[0].trim();
+        // An access block or service error page is not evidence of a bad image.
+        if (res.statusCode !== 200 || res.headers['content-encoding'] || !mime?.startsWith('image/')) {
           res.destroy(); reject(new ProviderError('unavailable')); return;
+        }
+        if (Number(res.headers['content-length']) > LIMIT) {
+          res.destroy(); reject(new ProviderError('invalid_output')); return;
         }
         let size = 0;
         const chunks = [];
@@ -203,7 +213,7 @@ export async function fetchRaster(url, signal, { lookup = dnsLookup, request = h
         });
         res.once('end', () => {
           const image = checkedRaster(Buffer.concat(chunks));
-          if (!image || image.mime !== res.headers['content-type']?.split(';')[0].trim()) {
+          if (!image || image.mime !== mime) {
             reject(new ProviderError('invalid_output'));
           } else resolve(image);
         });

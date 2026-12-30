@@ -8,6 +8,7 @@ import { connect } from './peer.mjs';
 import { collect, media } from './collector.mjs';
 import { Library, demand } from './library.mjs';
 import { createMediaDispatch, isMediaMethod } from './media-dispatch.mjs';
+import { createArtwork } from './media-artwork.mjs';
 import { createMediaLibrary, migrate as migrateLibrary } from './media-library.mjs';
 import { createYouTubeProvider, migrate as migrateProvider } from './youtube-provider.mjs';
 import { createYouTubeCatalog, migrate as migrateCatalog } from './youtube-catalog.mjs';
@@ -85,17 +86,20 @@ async function setupMedia(db,config,state) {
     if (/^\.pending-[a-f0-9]{32}$/.test(entry.name) && !entry.isDirectory())
       await unlink(join(artworkRoot,entry.name));
   }
+  const artwork=createArtwork(ctx,{provider,catalog,artworkRoot});
+  await artwork.recover(signal);
+  const thumbnails=lane('YouTube artwork',1000,()=>artwork.step({signal}));
   const durations=db.observeMediaDurations(viewing.reconcileDuration);
   const discovery=lane('YouTube catalog',1000,()=>{ durations.flush(); return catalog.step({signal}); });
   const jobs=lane('media acquisition',1000,()=>acquisition.step({signal}));
-  const dispatch=createMediaDispatch({ctx,provider,catalog,acquisition,library,viewing,artworkRoot,snapshotReady:durations.ready,
+  const dispatch=createMediaDispatch({ctx,catalog,acquisition,library,viewing,artworkRoot,snapshotReady:durations.ready,
     onCommand(action,outcome) {
       if (outcome==='unchanged') return;
       if (action==='refresh') discovery.wake();
       if (['download','playlist','pause','resume','cancel','retry'].includes(action)) jobs.wake();
     },
   });
-  return {discovery,jobs,dispatch,library};
+  return {discovery,jobs,thumbnails,dispatch,library};
 }
 // @relation(RF-SW-MEDIA-REC-004, RF-SW-MEDIA-REC-010, scope=range_end)
 
@@ -181,7 +185,7 @@ async function run() {
       demand(false,404);
     }
     const peer=lane('peer connection',1000,()=>connect(port,key,dispatch,signal));
-    await Promise.all([peer.run(),rss.run(),podcasts.run(),runtime.discovery.run(),runtime.jobs.run()]);
+    await Promise.all([peer.run(),rss.run(),podcasts.run(),runtime.discovery.run(),runtime.jobs.run(),runtime.thumbnails.run()]);
   } finally {
     if (hup) process.off('SIGHUP',hup);
     await reloading?.catch(()=>{});

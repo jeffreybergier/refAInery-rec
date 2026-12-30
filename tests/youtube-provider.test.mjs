@@ -442,7 +442,7 @@ test('artwork rejects raw URLs, oversized/non-raster payloads, private DNS and r
     lookup: async () => [{ address: '127.0.0.1', family: 4 }], request: () => assert.fail('private address connected'),
   }), isCode('unavailable'));
   // Real parser on a synthetic HTTP response; no lookup or socket escapes the test.
-  const reply = (status, bytes = tinyPng, mime = 'image/png') => (_url, options, onResponse) => {
+  const reply = (status, bytes = tinyPng, mime = 'image/png', retryAfter) => (_url, options, onResponse) => {
     options.lookup('yt3.ggpht.com', {}, (_error, address, family) => {
       assert.equal(address, '8.8.8.8');
       assert.equal(family, 4);
@@ -451,7 +451,7 @@ test('artwork rejects raw URLs, oversized/non-raster payloads, private DNS and r
     request.end = () => {
       const response = Readable.from([bytes]);
       response.statusCode = status;
-      response.headers = { location: 'https://127.0.0.1/', 'content-type': mime };
+      response.headers = { location: 'https://127.0.0.1/', 'content-type': mime, 'retry-after': retryAfter };
       onResponse(response);
     };
     return request;
@@ -474,7 +474,20 @@ test('artwork rejects raw URLs, oversized/non-raster payloads, private DNS and r
   } });
   assert.equal(image.mime, 'image/jpeg');
   assert.equal(rasterMime(image.bytes), 'image/jpeg');
-  await assert.rejects(fetchRaster(thumbnail, undefined, { lookup, request: reply(302) }), isCode('unavailable'));
+  for (const status of [404, 410]) {
+    await assert.rejects(fetchRaster(thumbnail, undefined, { lookup, request: reply(status) }), isCode('artwork_missing'));
+  }
+  for (const status of [302, 403, 500, 503]) {
+    await assert.rejects(fetchRaster(thumbnail, undefined, { lookup, request: reply(status) }), isCode('unavailable'));
+  }
+  await assert.rejects(fetchRaster(thumbnail, undefined, { lookup, request: reply(429) }), isCode('throttled'));
+  await assert.rejects(fetchRaster(thumbnail, undefined, {
+    lookup, now: () => 1000, request: reply(503, tinyPng, 'text/html', '1800'),
+  }), { code: 'throttled', retryAt: 1801000 });
+  await assert.rejects(fetchRaster(thumbnail, undefined, { lookup, request: reply(200, Buffer.from('blocked'), 'text/html') }), isCode('unavailable'));
+  for (const bytes of [tinyPng.subarray(0, -3), Buffer.alloc(262145)]) {
+    await assert.rejects(fetchRaster(thumbnail, undefined, { lookup, request: reply(200, bytes) }), isCode('invalid_output'));
+  }
   await assert.rejects(fetchRaster(destination, undefined, { lookup, request: reply(302) }), isCode('unavailable'));
   assert.deepEqual(await fetchRaster(destination, undefined, { lookup, request: reply(200) }), { mime: 'image/png', bytes: tinyPng });
   const metadata = Buffer.alloc(4 + text.length);

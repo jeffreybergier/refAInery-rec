@@ -110,6 +110,19 @@ export function catalogRecords({ db, project }) {
     ON CONFLICT(id) DO UPDATE SET artwork_id=excluded.artwork_id, artwork_key=excluded.artwork_key, record=excluded.record`);
   const putEntry = db.prepare(`INSERT INTO yt_entries VALUES (?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET record=excluded.record`);
+  // The private record retains its candidate ID even while the public snapshot
+  // shows a placeholder. Refreshing metadata must not reset a retry deadline.
+  const enqueue = db.prepare('INSERT OR IGNORE INTO yt_artwork(id) VALUES (?)');
+  const ready = db.prepare("SELECT 1 FROM yt_artwork WHERE id=? AND state='ready'");
+  const owner = db.prepare(`SELECT 'video' AS kind, record FROM yt_videos WHERE artwork_id=?
+    UNION ALL SELECT 'playlist', record FROM yt_playlists WHERE artwork_id=?`);
+  function projectCandidate(kind, value) {
+    if (value.artworkId) {
+      enqueue.run(value.artworkId);
+      if (!ready.get(value.artworkId)) value = { ...value, artworkId: null };
+    }
+    project(kind, value.id, value);
+  }
   const playlistArt = db.prepare('SELECT artwork_key FROM yt_playlists WHERE artwork_id = ?');
   const videoArt = db.prepare('SELECT artwork_key, video_key FROM yt_videos WHERE artwork_id = ?');
   const missingArt = db.prepare(`SELECT id, video_key, record FROM yt_videos
@@ -130,7 +143,7 @@ export function catalogRecords({ db, project }) {
           if (!canShowArtwork(value.availability) || !/^[A-Za-z0-9_-]{11}$/.test(row.video_key)) continue;
           value.artworkId = artworkId('video', row.id, VIDEO_THUMBNAIL);
           putVideo.run(row.id, row.video_key, value.artworkId, VIDEO_THUMBNAIL, JSON.stringify(value));
-          project('video', row.id, value);
+          projectCandidate('video', value);
         }
       }
     },
@@ -157,13 +170,13 @@ export function catalogRecords({ db, project }) {
         const json = JSON.stringify(value);
         if (previousPlaylists.get(id) === json) continue;
         putPlaylist.run(id, key, value.artworkId, art, json);
-        project('playlist', id, value);
+        projectCandidate('playlist', value);
       }
       for (const [id, { key, art, value, stored }] of videos) {
         const json = JSON.stringify(value);
         if (stored?.record === json) continue;
         putVideo.run(id, key, value.artworkId, art, json);
-        project('video', id, value);
+        projectCandidate('video', value);
       }
       for (const [id, value] of entries) {
         const json = JSON.stringify(value);
@@ -179,6 +192,11 @@ export function catalogRecords({ db, project }) {
       const row = typeof id === 'string' ? getVideo.get(id) : null;
       return row ? { videoKey: row.video_key, availability: readRecord(row).availability } : null;
     },
+    projectArtwork(id) {
+      const row = owner.get(id, id);
+      if (row) projectCandidate(row.kind, readRecord(row));
+    },
+    artworkReady: id => !!ready.get(id) && !!owner.get(id, id),
     artworkTarget(id) {
       if (typeof id !== 'string') return null;
       const video = videoArt.get(id);

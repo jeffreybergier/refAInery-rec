@@ -11,6 +11,7 @@ import { createViewingHistory, migrate as migrateViewing } from '../source/viewi
 import { join } from 'node:path';
 import { Library } from '../source/library.mjs';
 import { createMediaDispatch } from '../source/media-dispatch.mjs';
+import { createArtwork } from '../source/media-artwork.mjs';
 
 const id=n=>n.toString(16).padStart(64,'0');
 const videoId=id(1000), playlistId=id(2000), repId=id(3000), jobId=id(4000);
@@ -22,7 +23,7 @@ function fixture(db,{now=()=>0,artworkRoot,artwork,artworkTarget=()=>({kind:'vid
   const p=(kind,key,value)=>ctx.atomic(()=>ctx.project(kind,key,value));
   const job={id:jobId,videoId,representationId:repId,state:'queued',transferredBytes:0,totalBytes:null,etaMs:null,failure:null,updatedAt:0};
   const dispatch=createMediaDispatch({ctx,provider:{artwork},catalog:{status:()=>sync,requestRefresh:()=>({sync}),
-    artworkTarget},
+    artworkReady:id=>!!artworkTarget(id)},
     acquisition:{accept:()=>{
       ctx.project('job',jobId,job);
       return {entries:[{videoId,outcome:'queued',jobId,representationId:repId}]};
@@ -160,12 +161,12 @@ test('real workers retain completed bytes and history under provider loss and re
 });
 
 // @relation(RF-SWT-MEDIA-REC-006, RF-SWT-MEDIA-REC-025, scope=line, role=Test)
-test('video thumbnails backfill locally, load once on demand and survive REC restart',async t=>{
+test('video thumbnails backfill privately, publish once in the background and survive restart',async t=>{
   const root=mkdtempSync(join(tmpdir(),'rec-video-thumbnails-'));
   const artworkRoot=join(root,'artwork'); await mkdir(artworkRoot);
   const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC','base64');
   const videoKey='Abc_123-xyz';
-  let db, calls=0;
+  let db, worker, calls=0;
   t.after(()=>{ db?.close(); rmSync(root,{recursive:true,force:true}); });
   function start(seed=false) {
     db=new Library(join(root,'db'));
@@ -185,13 +186,22 @@ test('video thumbnails backfill locally, load once on demand and survive REC res
       return {mime:'image/png',bytes:png};
     }};
     const catalog=createYouTubeCatalog(ctx,{provider}); catalog.recover();
-    return createMediaDispatch({ctx,catalog,provider,artworkRoot,
+    worker={ctx,catalog,provider,artworkRoot};
+    return createMediaDispatch({ctx,catalog,artworkRoot,
       library:{usage:async()=>({completedBytes:0,incompleteBytes:0})}});
   }
   const dispatch=start(true);
+  const before=await dispatch('rec.catalog',{cursor:null});
+  assert.deepEqual(before.rows.filter(row=>row.type==='video').map(row=>row.artworkId),[null,null]);
+  const art=createArtwork(worker.ctx,worker);
+  await art.recover();
+  const candidate=db.db.prepare('SELECT artwork_id FROM yt_videos WHERE video_key=?').get(videoKey).artwork_id;
+  assert.deepEqual(await dispatch('rec.artwork',{id:`rca_${candidate}`}),{error:'not_found'});
+  assert.equal(calls,0);
+  await art.step();
   const page=await dispatch('rec.catalog',{cursor:null});
   const [first,unavailable]=page.rows.filter(row=>row.type==='video');
-  assert.equal(calls,0);
+  assert.equal(calls,1);
   assert.match(first.artworkId,/^rca_[a-f0-9]{64}$/);
   assert.equal(unavailable.artworkId,null);
   assert.ok(!JSON.stringify(page).includes(videoKey));
@@ -201,6 +211,8 @@ test('video thumbnails backfill locally, load once on demand and survive REC res
   assert.equal(calls,1);
   db.close();
   const after=start();
+  const restarted=createArtwork(worker.ctx,worker);
+  await restarted.recover(); await restarted.step();
   assert.deepEqual(await after('rec.catalog',{cursor:null}),page);
   assert.deepEqual(await after('rec.artwork',params),expected);
   assert.equal(calls,1);
@@ -211,21 +223,23 @@ test('only scoped raster artwork is returned, and provider errors never escape',
   const db=new Library(':memory:'); t.after(()=>db.close());
   const artworkRoot=mkdtempSync(join(tmpdir(),'rec-artwork-')); t.after(()=>rmSync(artworkRoot,{recursive:true,force:true}));
   const params={id:`rca_${id(1)}`};
-  let reply=()=>({mime:'image/png',bytes:Buffer.from('<svg>private-url</svg>')});
+  const file=join(artworkRoot,id(1));
+  await writeFile(file,'<svg>private-url</svg>');
+  let calls=0;
   let target={kind:'video',key:'private-target'};
-  const {dispatch}=fixture(db,{artworkRoot,artwork:()=>reply(),artworkTarget:()=>target});
+  const {dispatch}=fixture(db,{artworkRoot,artwork:()=>{calls++; throw Error('private URL');},artworkTarget:()=>target});
   assert.deepEqual(await dispatch('rec.artwork',{id:'https://example.invalid/private'}),{error:'invalid_request'});
   assert.deepEqual(await dispatch('rec.artwork',params),{error:'not_found'});
-  reply=()=>{throw Error('a private URL');};
+  await writeFile(file,Buffer.alloc(0));
   assert.deepEqual(await dispatch('rec.artwork',params),{error:'not_found'});
-  const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jH2sAAAAASUVORK5CYII=','base64');
+  const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC','base64');
   const large=Buffer.from(png); large.writeUInt32BE(513,16);
-  reply=()=>({mime:'image/png',bytes:large});
+  await writeFile(file,large);
   assert.deepEqual(await dispatch('rec.artwork',params),{error:'not_found'});
-  reply=()=>({mime:'image/png',bytes:png});
+  await writeFile(file,png);
   const accepted=await dispatch('rec.artwork',params);
   assert.deepEqual(accepted,{...params,mime:'image/png',data:png.toString('base64')});
-  reply=()=>{throw Error('should serve immutable cache');};
+  assert.equal(calls,0);
   assert.deepEqual(await dispatch('rec.artwork',params),accepted);
   target=null;
   assert.deepEqual(await dispatch('rec.artwork',params),{error:'not_found'});

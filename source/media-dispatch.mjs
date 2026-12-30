@@ -1,6 +1,5 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
-import { constants } from 'node:fs';
-import { link, open, unlink, writeFile } from 'node:fs/promises';
+import { cachedRaster } from './media-artwork.mjs';
 import { join } from 'node:path';
 import { demand, mediaKinds as K } from './library.mjs';
 
@@ -197,64 +196,15 @@ function commands({db,atomic,now},{catalog,acquisition,library,viewing,onCommand
 }
 // @relation(RF-SW-MEDIA-REC-014, RF-SW-MEDIA-REC-017, RF-SW-MEDIA-REC-027, scope=range_end)
 
-const artLimit=262144;
-function rasterMime(b) {
-  if (!Buffer.isBuffer(b) || b.length>artLimit) return null;
-  const bounded=(w,h)=>w>0 && h>0 && w<=512 && h<=512;
-  if (b.length>=45 && b.subarray(0,8).toString('hex')==='89504e470d0a1a0a' && b.readUInt32BE(8)===13 &&
-      b.toString('ascii',12,16)==='IHDR' && b.subarray(-12).toString('hex')==='0000000049454e44ae426082' &&
-      bounded(b.readUInt32BE(16),b.readUInt32BE(20))) return 'image/png';
-  if (b.length>=12 && b.readUInt16BE(0)===0xffd8 && b.readUInt16BE(b.length-2)===0xffd9) {
-    for (let i=2;i+9<b.length && b[i]===255;) {
-      const tag=b[i+1], n=b.readUInt16BE(i+2);
-      if (n<2 || i+2+n>b.length) break;
-      if ([192,193,194].includes(tag) && n>=8 && bounded(b.readUInt16BE(i+5),b.readUInt16BE(i+7))) return 'image/jpeg';
-      if (tag===218) break;
-      i+=2+n;
-    }
-  }
-  return null;
-}
-async function cachedRaster(path,signal) {
-  const fd=await open(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
-  try {
-    const st=await fd.stat();
-    demand(st.isFile() && st.size>0 && st.size<=artLimit,404);
-    const bytes=Buffer.alloc(st.size);
-    for (let n=0;n<bytes.length;) {
-      signal?.throwIfAborted();
-      const {bytesRead}=await fd.read(bytes,n,bytes.length-n,n);
-      demand(bytesRead>0,404); n+=bytesRead;
-    }
-    const mime=rasterMime(bytes);
-    demand(mime,404);
-    return {mime,data:bytes.toString('base64')};
-  } finally { await fd.close(); }
-}
-
 // @relation(RF-SW-MEDIA-REC-025, scope=range_start, role=Implementation)
-async function artwork({catalog,provider,artworkRoot},id,signal) {
-  const privateId=decode('artwork',id), path=join(artworkRoot,privateId);
+async function artwork({catalog,artworkRoot},id,signal) {
+  const privateId=decode('artwork',id);
   try {
-    const target=catalog.artworkTarget(privateId);
-    demand(target,404);
-    const reply=async()=>{
-      const cached=await cachedRaster(path,signal);
-      signal?.throwIfAborted();
-      demand(catalog.artworkTarget(privateId),404);
-      return {id,...cached};
-    };
-    try { return await reply(); }
-    catch (e) { if (e.code!=='ENOENT') throw e; }
-    const {mime,bytes}=await provider.artwork({...target,signal});
-    demand(mime && rasterMime(bytes)===mime,404);
+    demand(catalog.artworkReady(privateId),404);
+    const cached=await cachedRaster(join(artworkRoot,privateId),signal);
     signal?.throwIfAborted();
-    const staged=join(artworkRoot,`.pending-${randomBytes(16).toString('hex')}`);
-    try {
-      await writeFile(staged,bytes,{flag:'wx',mode:0o600,signal});
-      try { await link(staged,path); } catch (e) { if (e.code!=='EEXIST') throw e; }
-    } finally { await unlink(staged).catch(()=>{}); }
-    return await reply();
+    demand(cached && catalog.artworkReady(privateId),404);
+    return {id,mime:cached.mime,data:cached.bytes.toString('base64')};
   } catch { return {error:'not_found'}; }
 }
 // @relation(RF-SW-MEDIA-REC-025, scope=range_end)
@@ -264,7 +214,7 @@ export function createMediaDispatch({ctx,...services}) {
   const {library,catalog,snapshotReady=()=>true}=services;
   const catalogPage=catalogPages(ctx,catalog,library,snapshotReady);
   const control=commands(ctx,services);
-  // HELM devices multiplex through one REC peer. Share a cache miss, but
+  // HELM devices multiplex through one REC peer. Share a cache read, but
   // never let an aborted peer's request own a new connection's response.
   const loadingArtwork=new Map();
   async function readArtwork(id,signal) {
